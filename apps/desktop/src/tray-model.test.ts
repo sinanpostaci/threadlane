@@ -2229,6 +2229,62 @@ test('minimal tray requires complete observations before reporting numeric zero'
   }
 });
 
+test('minimal tray uses exact scoped Doing totals to verify coverage in a Done-heavy backlog', () => {
+  const identity = makeIdentity();
+  const done = Array.from({ length: 200 }, (_, index) =>
+    makeBacklogItem(identity, {
+      item_id: `blg-tray-done-${index}`,
+      kind: 'coworker',
+      status: 'done',
+      current_execution_ref: null,
+      completion_note: 'Delivery attested',
+      completion_evidence: 'Checked fixture',
+      completed_at_ms: NOW_MS - 4_000,
+    }),
+  );
+  const statusCounts = { todo: 0, doing: 0, blocked: 0, done: 220 };
+  const baseWork: Partial<WorkspaceChatWork> = {
+    items: done,
+    status_counts: statusCounts,
+    bounds: { items_omitted: 20, events_omitted: 0, presence_omitted: 0 },
+  };
+  const project = (work: Partial<WorkspaceChatWork>) =>
+    projectMinimalTrayModel(makeWorkspaceSnapshot({
+      chats: [makeChatSummary(identity)],
+      native_samples: [makeNativeSample({ chat_identity: identity })],
+      chat_work: [makeChatWork(identity, { ...baseWork, ...work })],
+    }), { nowMs: NOW_MS });
+
+  const covered = project({});
+  assert.equal(covered.workingCount, 0);
+  assert.equal(covered.attentionCount, 0);
+  assert.equal(covered.liveCountsPartial, false);
+  assert.equal(covered.headerStatusLabel, '0 working · 0 need you');
+
+  const coworkerItem = makeBacklogItem(identity, {
+    item_id: 'blg-tray-coworker',
+    kind: 'coworker',
+    current_execution_ref: null,
+  });
+  const coworkerItems = [coworkerItem, ...done.slice(1)];
+  const oneDoing = { ...statusCounts, doing: 1, done: 219 };
+  assert.equal(project({ items: coworkerItems, status_counts: oneDoing }).workingCount, 0);
+
+  const incomplete: Partial<WorkspaceChatWork>[] = [
+    { status_counts: undefined },
+    { items: coworkerItems, status_counts: statusCounts },
+    { status_counts: { ...statusCounts, doing: 1, done: 219 } },
+    { items: [makeBacklogItem(identity), ...done.slice(1)], status_counts: oneDoing },
+  ];
+  for (const work of incomplete) {
+    const partial = project(work);
+    assert.equal(partial.workingCount, null);
+    assert.equal(partial.attentionCount, 0);
+    assert.equal(partial.liveCountsPartial, true);
+    assert.equal(partial.headerStatusLabel, 'Live status partial');
+  }
+});
+
 test('minimal tray keeps same-thread chats isolated by full four-part identity and scoped Codex target', () => {
   const alphaIdentity = makeIdentity({
     binding_id: 'bind-alpha-scope',

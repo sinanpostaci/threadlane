@@ -2855,6 +2855,7 @@ export interface ChatWorkLiveness {
   chatKey: string | null;
   identity: WorkspaceChatIdentity | null;
   workAvailable: boolean;
+  statusCounts?: WorkspaceBacklogStatusCounts;
   items: ChatWorkItem[];
   events: ChatWorkEvent[];
   presence: ChatWorkPresence[];
@@ -3189,6 +3190,7 @@ export function evaluateChatWorkLiveness(
     chatKey: selection.chatKey,
     identity: selection.identity,
     workAvailable: selection.availability === 'available',
+    statusCounts: selection.statusCounts,
     items: selection.items,
     events: selection.events,
     presence: selection.presence,
@@ -3382,11 +3384,6 @@ function resolveCurrentWorkerNonLiveEvidence(
   return 'degraded';
 }
 
-/**
- * Any omitted backlog item prevents ruling out an unconfirmed Doing Worker
- * outside the bounded item page. Omitted stream events do not hide current
- * backlog items and therefore do not trigger this guard.
- */
 function hasOmittedChatWorkItems(liveness: ChatWorkLiveness): boolean {
   return !(
     Number.isFinite(liveness.bounds.itemsOmitted) &&
@@ -3397,11 +3394,8 @@ function hasOmittedChatWorkItems(liveness: ChatWorkLiveness): boolean {
 export function hasObservedCurrentDoingWorkers(
   liveness: ChatWorkLiveness,
 ): boolean {
-  if (hasOmittedChatWorkItems(liveness)) {
-    return false;
-  }
   if (liveness.identity === null) {
-    return !liveness.items.some(
+    return !hasOmittedChatWorkItems(liveness) && !liveness.items.some(
       (item) =>
         item.kind === 'worker' &&
         item.status === 'doing' &&
@@ -3409,17 +3403,20 @@ export function hasObservedCurrentDoingWorkers(
     );
   }
   const expectedBindingId = liveness.identity.binding_id;
-  const doingWorkerItems: ChatWorkItem[] = [];
-  for (const item of reconcileChatWorkItems(liveness.items).items) {
-    if (
-      item.binding_id === expectedBindingId &&
-      item.kind === 'worker' &&
-      item.status === 'doing' &&
-      cleanOptionalString(item.current_execution_ref) !== null
-    ) {
-      doingWorkerItems.push(item);
-    }
+  const scopedDoingItems = reconcileChatWorkItems(liveness.items).items.filter(
+    (item) => item.binding_id === expectedBindingId && item.status === 'doing',
+  );
+  // Totals from the same binding prove coverage of Doing items when the
+  // bounded page omits work in other statuses.
+  if (
+    hasOmittedChatWorkItems(liveness) &&
+    (!liveness.workAvailable || liveness.statusCounts?.doing !== scopedDoingItems.length)
+  ) {
+    return false;
   }
+  const doingWorkerItems = scopedDoingItems.filter(
+    (item) => item.kind === 'worker' && cleanOptionalString(item.current_execution_ref) !== null,
+  );
   if (doingWorkerItems.length === 0) {
     return (
       liveness.workAvailable ||
