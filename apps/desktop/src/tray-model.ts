@@ -2279,9 +2279,11 @@ export function projectMinimalTrayModel(
   let workingCount = 0;
   let attentionCount = 0;
   let hasStaleCoworker = false;
+  const chatInventoryIncomplete = normalizedSnapshot.bounds.chat_inventory_incomplete === true;
   let coworkerCoverageComplete =
     errorText === null &&
     unavailableSourceCount === 0 &&
+    !chatInventoryIncomplete &&
     normalizedSnapshot.bounds.native_samples_omitted === 0;
   let workerCoverageComplete = coworkerCoverageComplete;
 
@@ -2459,6 +2461,8 @@ export function projectMinimalTrayModel(
   if (rows.length === 0) {
     if (errorText !== null) {
       emptyMessage = 'Live chat indicators are withheld until a refresh succeeds.';
+    } else if (chatInventoryIncomplete) {
+      emptyMessage = 'Chat inventory is incomplete. Live status is unavailable.';
     } else if (liveCountsUnknown || liveCountsPartial) {
       emptyMessage = 'Live chat indicators are withheld until a fresh sample arrives.';
     } else {

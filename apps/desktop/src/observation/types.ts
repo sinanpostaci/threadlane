@@ -605,6 +605,8 @@ export interface WorkspaceMessagesWindow {
 }
 
 export interface WorkspaceSnapshotBounds {
+  /** A runtime inventory could not be read or discovered completely. */
+  chat_inventory_incomplete?: boolean;
   native_samples_omitted: number;
   job_histories_omitted: number;
   messages_omitted: number;

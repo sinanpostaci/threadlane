@@ -353,6 +353,8 @@ pub struct NativeChatSamplesReadReport {
     pub entries: Vec<NativeChatSampleReadEntry>,
     /// Count of samples omitted due to the per-source `128` cap or failed validation.
     pub omitted_count: usize,
+    /// The scan could not account for all possible chat samples.
+    pub inventory_incomplete: bool,
     /// Sanitized non-fatal warnings encountered while scanning sample sidecars.
     pub warnings: Vec<String>,
 }
@@ -700,6 +702,7 @@ pub fn read_workspace_native_samples_readonly(
             samples_dir: expected_samples_dir,
             entries: Vec::new(),
             omitted_count: 0,
+            inventory_incomplete: false,
             warnings: Vec::new(),
         });
     };
@@ -715,11 +718,13 @@ pub fn read_workspace_native_samples_readonly(
     })?;
 
     let mut warnings = Vec::new();
+    let mut inventory_incomplete = false;
     let mut raw_samples = Vec::new();
     let mut path_by_key = std::collections::BTreeMap::new();
 
     for (scanned, entry_res) in read_dir.enumerate() {
         if scanned >= MAX_SAMPLE_DIR_SCAN_ENTRIES {
+            inventory_incomplete = true;
             warnings.push(format!(
                 "native chat samples scan capped at {MAX_SAMPLE_DIR_SCAN_ENTRIES} entries"
             ));
@@ -729,6 +734,7 @@ pub fn read_workspace_native_samples_readonly(
         let entry = match entry_res {
             Ok(e) => e,
             Err(err) => {
+                inventory_incomplete = true;
                 warnings.push(format!(
                     "skipped unreadable directory entry in native-chat-samples ({})",
                     sanitize_diagnostic_text(&err.kind().to_string())
@@ -754,6 +760,7 @@ pub fn read_workspace_native_samples_readonly(
             Ok(Some(b)) => b,
             Ok(None) => continue,
             Err(err) => {
+                inventory_incomplete = true;
                 warnings.push(format!(
                     "skipped invalid native chat sample sidecar ({})",
                     err.code()
@@ -765,21 +772,25 @@ pub fn read_workspace_native_samples_readonly(
         let sample = match parse_workspace_native_sample_sidecar(&bytes) {
             Ok(s) => s,
             Err(_) => {
+                inventory_incomplete = true;
                 warnings.push("skipped malformed native chat sample sidecar JSON".to_string());
                 continue;
             }
         };
         if sample.validate().is_err() {
+            inventory_incomplete = true;
             warnings.push(
                 "skipped native chat sample failing identity or epoch validation".to_string(),
             );
             continue;
         }
         let Ok(expected_name) = native_chat_sample_filename(&sample.chat_identity) else {
+            inventory_incomplete = true;
             warnings.push("skipped native chat sample with invalid canonical key".to_string());
             continue;
         };
         if expected_name != file_name {
+            inventory_incomplete = true;
             warnings.push(
                 "skipped native chat sample whose filename did not match chat_identity".to_string(),
             );
@@ -789,6 +800,7 @@ pub fn read_workspace_native_samples_readonly(
             &clean_state_dir,
             Path::new(&sample.chat_identity.canonical_project_scope),
         ) {
+            inventory_incomplete = true;
             warnings.push("skipped native chat sample overlapping runtime state_dir".to_string());
             continue;
         }
@@ -825,6 +837,7 @@ pub fn read_workspace_native_samples_readonly(
         samples_dir: clean_samples_dir,
         entries,
         omitted_count,
+        inventory_incomplete,
         warnings,
     })
 }

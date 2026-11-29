@@ -67,6 +67,11 @@ impl ObservationService {
         self.registry.set_runtime_state_dir(runtime_state_dir);
     }
 
+    /// Preserves an initial runtime path failure for inventory coverage.
+    pub(crate) fn mark_runtime_path_unresolved(&self) {
+        self.registry.mark_runtime_path_unresolved();
+    }
+
     /// Returns the current inventory of configured and linked observation sources.
     pub(crate) fn sources(&self) -> Vec<ObservationSource> {
         let registry = self.registry.clone();

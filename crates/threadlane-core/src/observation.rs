@@ -7213,6 +7213,13 @@ pub fn project_safe_workspace_messages(
 /// Top-level truncation and bound accounting on [`WorkspaceSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WorkspaceSnapshotBounds {
+    /// Whether a runtime inventory could not be read or discovered completely.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub chat_inventory_incomplete: bool,
     /// Native samples omitted due to validation or the `128`/source cap.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub native_samples_omitted: usize,
@@ -9230,6 +9237,7 @@ impl WorkspaceSnapshot {
         }
 
         let bounds = WorkspaceSnapshotBounds {
+            chat_inventory_incomplete: self.bounds.chat_inventory_incomplete,
             native_samples_omitted: self
                 .bounds
                 .native_samples_omitted

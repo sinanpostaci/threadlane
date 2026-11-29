@@ -445,6 +445,7 @@ impl ObservationService {
 
         let registry = self.registry.clone();
         let inventory = registry.inventory();
+        let mut chat_inventory_incomplete = inventory.chat_inventory_incomplete;
 
         let mut warning_collector = ObservationWarningCollector::new();
         seed_warning_collector_from_observation(&mut warning_collector, &observation);
@@ -498,7 +499,7 @@ impl ObservationService {
                 }
             }
 
-            project_single_source_workspace(
+            chat_inventory_incomplete |= project_single_source_workspace(
                 spec,
                 &query,
                 generated_at_ms,
@@ -603,6 +604,7 @@ impl ObservationService {
             native_samples: retained_samples,
             job_histories: bounded_histories,
             bounds: WorkspaceSnapshotBounds {
+                chat_inventory_incomplete,
                 native_samples_omitted,
                 job_histories_omitted,
                 messages_omitted: messages
@@ -691,13 +693,14 @@ fn project_single_source_workspace(
         (String, String, String),
         Vec<WorkspaceChatIdentity>,
     >,
-) {
+) -> bool {
     let source_id = &spec.source.id;
-    let core_states = load_source_core_states_readonly(spec);
+    let (core_states, mut chat_inventory_incomplete) = load_source_core_states_readonly(spec);
 
     // 1. Read native samples across deduplicated runtime_state_dirs in strictly read-only mode.
-    let (source_samples, source_samples_omitted, sample_warnings) =
+    let (source_samples, source_samples_omitted, sample_inventory_incomplete, sample_warnings) =
         read_and_reconcile_source_native_samples(spec, generated_at_ms, sample_cache);
+    chat_inventory_incomplete |= sample_inventory_incomplete;
     *native_samples_omitted = native_samples_omitted.saturating_add(source_samples_omitted);
     warning_collector.extend_source(source_id, WARNING_ORIGIN_SNAPSHOT, sample_warnings);
 
@@ -948,6 +951,16 @@ fn project_single_source_workspace(
             .entry((identity.binding_id.clone(), identity.thread_uuid.clone()))
             .or_default() += 1;
     }
+    // A binding alone does not provide a verified project scope for a chat row.
+    // It still proves that chat discovery could not account for the entire runtime.
+    chat_inventory_incomplete |=
+        core_states
+            .iter()
+            .flat_map(|state| &state.bindings)
+            .any(|binding| {
+                !binding_thread_counts
+                    .contains_key(&(binding.binding_id.clone(), binding.thread_uuid.clone()))
+            });
     for (chat_key, identity) in candidate_chats {
         let stats = chat_job_stats.remove(&chat_key).unwrap_or_default();
         let native_sample = samples_by_chat_key.get(&chat_key).copied();
@@ -1088,6 +1101,7 @@ fn project_single_source_workspace(
 
         all_chats.insert(chat_key, summary);
     }
+    chat_inventory_incomplete
 }
 
 /// Projects verified, read-only shadow decision advisor badges for retained Worker items in one
@@ -1310,9 +1324,10 @@ fn read_and_reconcile_source_native_samples(
     spec: &SourceSpec,
     generated_at_ms: i64,
     sample_cache: &BoundedSampleCache,
-) -> (Vec<WorkspaceNativeSample>, usize, Vec<String>) {
+) -> (Vec<WorkspaceNativeSample>, usize, bool, Vec<String>) {
     let mut disk_samples_by_key: BTreeMap<String, WorkspaceNativeSample> = BTreeMap::new();
     let mut omitted = 0usize;
+    let mut inventory_incomplete = false;
     let mut warnings = Vec::new();
 
     let mut seen_paths = BTreeSet::new();
@@ -1327,6 +1342,7 @@ fn read_and_reconcile_source_native_samples(
         match fs::symlink_metadata(state_dir) {
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(_) => {
+                inventory_incomplete = true;
                 push_unique_string_warning(&mut warnings, WARN_NATIVE_SAMPLES_READ_FAILED);
                 continue;
             }
@@ -1347,6 +1363,7 @@ fn read_and_reconcile_source_native_samples(
         ) {
             Ok(report) => {
                 omitted = omitted.saturating_add(report.omitted_count);
+                inventory_incomplete |= report.inventory_incomplete;
                 for raw_warning in report.warnings {
                     let clean = sanitize_observation_summary(&raw_warning);
                     if !clean.is_empty() {
@@ -1402,6 +1419,7 @@ fn read_and_reconcile_source_native_samples(
                 }
             }
             Err(_) => {
+                inventory_incomplete = true;
                 push_unique_string_warning(&mut warnings, WARN_NATIVE_SAMPLES_READ_FAILED);
             }
         }
@@ -1414,7 +1432,12 @@ fn read_and_reconcile_source_native_samples(
         &mut warnings,
     );
     let (bounded, cap_omitted) = bound_workspace_native_samples_per_source(reconciled);
-    (bounded, omitted.saturating_add(cap_omitted), warnings)
+    (
+        bounded,
+        omitted.saturating_add(cap_omitted),
+        inventory_incomplete,
+        warnings,
+    )
 }
 
 fn collect_coworker_ledger_identities(
@@ -1607,8 +1630,9 @@ fn paths_overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
-fn load_source_core_states_readonly(spec: &SourceSpec) -> Vec<ReadonlyCoreStateSnapshot> {
+fn load_source_core_states_readonly(spec: &SourceSpec) -> (Vec<ReadonlyCoreStateSnapshot>, bool) {
     let mut snapshots = Vec::new();
+    let mut inventory_incomplete = false;
     let mut seen_dirs = BTreeSet::new();
     for state_dir in &spec.runtime_state_dirs {
         let key = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.clone());
@@ -1616,11 +1640,12 @@ fn load_source_core_states_readonly(spec: &SourceSpec) -> Vec<ReadonlyCoreStateS
             continue;
         }
         let db_path = state_dir.join(CORE_STATE_DB_FILE_NAME);
-        if let Ok(snapshot) = read_core_state_readonly(&db_path) {
-            snapshots.push(snapshot);
+        match read_core_state_readonly(&db_path) {
+            Ok(snapshot) => snapshots.push(snapshot),
+            Err(_) => inventory_incomplete = true,
         }
     }
-    snapshots
+    (snapshots, inventory_incomplete)
 }
 
 fn load_plan_revisions_map_readonly(plans_dir: &Path) -> BTreeMap<(String, u64), PlanRevision> {

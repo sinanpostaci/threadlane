@@ -2229,6 +2229,46 @@ test('minimal tray requires complete observations before reporting numeric zero'
   }
 });
 
+test('minimal tray retains observed activity and history when chat inventory is incomplete', () => {
+  const inventoryBounds = { chat_inventory_incomplete: true };
+  const empty = projectMinimalTrayModel(makeWorkspaceSnapshot({
+    bounds: inventoryBounds,
+    observation: { warnings: ['Skipped an unreadable runtime database.'] },
+  }), { nowMs: NOW_MS });
+  assert.equal(empty.headerStatusLabel, 'Live status unknown');
+  assert.equal(empty.workingCount, null);
+  assert.equal(empty.attentionCount, null);
+  assert.match(empty.emptyMessage ?? '', /Chat inventory is incomplete/);
+
+  const legacy = projectMinimalTrayModel(makeWorkspaceSnapshot({
+    observation: { warnings: ['The fixture still has readable chat inventory.'] },
+  }), { nowMs: NOW_MS });
+  assert.equal(legacy.workingCount, 0);
+  assert.equal(legacy.attentionCount, 0);
+  assert.equal(legacy.emptyMessage, 'No chats recorded yet.');
+
+  const identity = makeIdentity();
+  const partial = projectMinimalTrayModel(makeWorkspaceSnapshot({
+    bounds: inventoryBounds,
+    chats: [makeChatSummary(identity)],
+    native_samples: [makeNativeSample({ chat_identity: identity, activity: 'working' })],
+    chat_work: [makeChatWork(identity, {
+      items: [makeBacklogItem(identity, {
+        kind: 'coworker',
+        status: 'done',
+        current_execution_ref: null,
+        completion_note: 'Delivery attested',
+        completion_evidence: 'Checked fixture',
+        completed_at_ms: NOW_MS - 4_000,
+      })],
+    })],
+  }), { nowMs: NOW_MS });
+  assert.equal(partial.headerStatusLabel, 'Live status partial');
+  assert.equal(partial.workingCount, 1);
+  assert.equal(partial.attentionCount, null);
+  assert.deepEqual(partial.rows.map((row) => row.category), ['working', 'result']);
+});
+
 test('minimal tray uses exact scoped Doing totals to verify coverage in a Done-heavy backlog', () => {
   const identity = makeIdentity();
   const done = Array.from({ length: 200 }, (_, index) =>

@@ -96,6 +96,7 @@ pub(crate) struct SourceInventory {
     pub(crate) sources: Vec<ObservationSource>,
     pub(crate) specs: Vec<SourceSpec>,
     pub(crate) warnings: Vec<String>,
+    pub(crate) chat_inventory_incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,41 +186,59 @@ impl std::error::Error for ObservationSourceError {}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ObservationSourceRegistry {
-    config: Arc<Mutex<ObservationSourceConfig>>,
+    settings: Arc<Mutex<ObservationSourceSettings>>,
+}
+
+#[derive(Debug, Clone)]
+struct ObservationSourceSettings {
+    config: ObservationSourceConfig,
+    runtime_path_unresolved: bool,
 }
 
 impl ObservationSourceRegistry {
     pub(crate) fn new(config: ObservationSourceConfig) -> Self {
         Self {
-            config: Arc::new(Mutex::new(config)),
+            settings: Arc::new(Mutex::new(ObservationSourceSettings {
+                config,
+                runtime_path_unresolved: false,
+            })),
         }
     }
 
-    pub(crate) fn config(&self) -> ObservationSourceConfig {
-        self.config
+    fn settings(&self) -> std::sync::MutexGuard<'_, ObservationSourceSettings> {
+        self.settings
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    }
+
+    pub(crate) fn mark_runtime_path_unresolved(&self) {
+        self.settings().runtime_path_unresolved = true;
     }
 
     pub(crate) fn set_runtime_state_dir(&self, runtime_state_dir: Option<PathBuf>) {
-        let mut guard = self
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.runtime_state_dir = runtime_state_dir;
+        let mut settings = self.settings();
+        settings.config.runtime_state_dir = runtime_state_dir;
+        settings.runtime_path_unresolved = false;
     }
 
     #[cfg(unix)]
     pub(crate) fn inventory(&self) -> SourceInventory {
-        let config = self.config();
+        let ObservationSourceSettings {
+            config,
+            runtime_path_unresolved,
+        } = self.settings().clone();
         let mut warnings = Vec::new();
+        let mut chat_inventory_incomplete = runtime_path_unresolved;
+        if runtime_path_unresolved {
+            warnings.push("Local runtime state directory could not be resolved.".to_string());
+        }
         let mut builders: BTreeMap<String, SourceSpecAccumulator> = BTreeMap::new();
         let mut unavailable_sources: BTreeMap<String, ObservationSource> = BTreeMap::new();
 
         match validate_default_source(&config) {
             Ok(default_validated) => {
                 if let Some(warning) = default_validated.runtime_warning {
+                    chat_inventory_incomplete = true;
                     push_unique_warning(&mut warnings, warning);
                 }
                 let entry = builders
@@ -288,6 +307,7 @@ impl ObservationSourceRegistry {
                                 || acc.authority_dir != validated.authority_dir
                                 || acc.sessions_dir != validated.sessions_dir
                             {
+                                chat_inventory_incomplete = true;
                                 push_unique_warning(
                                     &mut warnings,
                                     format!(
@@ -303,6 +323,7 @@ impl ObservationSourceRegistry {
                             }
                         }
                         Ok(_) | Err(_) => {
+                            chat_inventory_incomplete = true;
                             push_unique_warning(
                                 &mut warnings,
                                 format!(
@@ -327,6 +348,7 @@ impl ObservationSourceRegistry {
                 }
             }
             Err(registry_warning) => {
+                chat_inventory_incomplete = true;
                 push_unique_warning(&mut warnings, registry_warning);
             }
         }
@@ -352,6 +374,7 @@ impl ObservationSourceRegistry {
             sources,
             specs,
             warnings,
+            chat_inventory_incomplete,
         }
     }
 
@@ -361,7 +384,7 @@ impl ObservationSourceRegistry {
         context_path: &Path,
     ) -> Result<ObservationSource, ObservationSourceError> {
         let validated = validate_linked_context(context_path)?;
-        let config = self.config();
+        let config = self.settings().config.clone();
 
         persist_linked_context_entry(
             &config.app_data_dir,
@@ -399,6 +422,7 @@ impl ObservationSourceRegistry {
             }],
             specs: Vec::new(),
             warnings: vec![UNSUPPORTED_PLATFORM_MESSAGE.to_string()],
+            chat_inventory_incomplete: true,
         }
     }
 

@@ -4140,6 +4140,95 @@ mod unix_workspace_tests {
     }
 
     #[test]
+    fn workspace_snapshot_distinguishes_empty_runtime_from_incomplete_chat_inventory() {
+        let tree = TestTree::new("incomplete-chat-inventory");
+        let stores = TestStores::new(&tree, "stores");
+        let app_data = tree.dir("app-data");
+        let service = ObservationService::new(stores.config(&app_data));
+        let read = || {
+            service
+                .workspace_snapshot(None)
+                .expect("workspace snapshot")
+        };
+
+        let empty = read();
+        assert!(empty.chats.is_empty());
+        assert!(!empty.bounds.chat_inventory_incomplete);
+        assert!(serde_json::to_value(empty).unwrap()["bounds"]
+            .get("chat_inventory_incomplete")
+            .is_none());
+        service.mark_runtime_path_unresolved();
+        assert!(read().bounds.chat_inventory_incomplete);
+        service.set_runtime_state_dir(Some(stores.state.clone()));
+        assert!(!read().bounds.chat_inventory_incomplete);
+
+        set_mode(&stores.state, 0o755);
+        let ignored_runtime = read();
+        assert!(ignored_runtime.chats.is_empty());
+        assert_eq!(
+            ignored_runtime.observation.sources[0].availability,
+            ObservationSourceAvailability::Available
+        );
+        assert!(ignored_runtime.bounds.chat_inventory_incomplete);
+        assert!(!ignored_runtime.observation.warnings.is_empty());
+        set_mode(&stores.state, 0o700);
+
+        let db_path = tree.write_file("stores/state/state.db", b"Invalid SQLite fixture", 0o600);
+        let invalid_db = read();
+        assert!(invalid_db.chats.is_empty());
+        assert!(invalid_db.bounds.chat_inventory_incomplete);
+        assert_eq!(
+            serde_json::to_value(invalid_db).unwrap()["bounds"]["chat_inventory_incomplete"],
+            true
+        );
+        assert_eq!(fs::read(&db_path).unwrap(), b"Invalid SQLite fixture");
+        fs::remove_file(&db_path).unwrap();
+
+        let thread = "0196ed00-0000-7000-8000-000000000402";
+        let mut core = Core::open(&db_path).expect("open private Core");
+        let binding = core.create_binding(thread, "Unscoped binding").unwrap();
+        let unscoped_binding = read();
+        assert!(unscoped_binding.chats.is_empty());
+        assert!(unscoped_binding.bounds.chat_inventory_incomplete);
+
+        let project = tree.dir("repo");
+        let identity = WorkspaceChatIdentity::new(
+            &stores.canonical_source_id(),
+            &binding.binding_id,
+            thread,
+            &path_text(&project),
+        )
+        .unwrap();
+        let now_ms = current_observation_time_ms();
+        write_workspace_native_sample_sidecar(
+            &stores.state,
+            &make_native_sample(
+                identity.clone(),
+                "epoch_inventory",
+                SampleTiming {
+                    sequence: 1,
+                    observed_at_ms: now_ms,
+                    last_success_at_ms: now_ms,
+                },
+                WorkspaceAvailabilityState::Available,
+                WorkspaceActivityState::Idle,
+                WorkspaceConfiguredSelection::unavailable(),
+                None,
+            ),
+        )
+        .expect("write resolved chat sample");
+        let resolved_binding = read();
+        assert_eq!(resolved_binding.chats[0].identity, identity);
+        assert!(!resolved_binding.bounds.chat_inventory_incomplete);
+
+        let samples_dir = stores.state.join("native-chat-samples");
+        for index in 0..1_025 {
+            fs::File::create(samples_dir.join(format!(".unrelated-{index}"))).unwrap();
+        }
+        assert!(read().bounds.chat_inventory_incomplete);
+    }
+
+    #[test]
     fn workspace_snapshot_reads_verified_fresh_chat_from_resolved_default_runtime_without_plans_or_approvals(
     ) {
         let tree = TestTree::new("fresh-chat-default-runtime");

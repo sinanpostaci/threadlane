@@ -1423,9 +1423,9 @@ fn main() -> ExitCode {
     let resolved_runtime_state_dir = resolve_desktop_runtime_state_dir(
         initial_runtime_state_dir.as_deref(),
         initial_demo_state_dir.as_deref(),
-    )
-    .ok()
-    .flatten();
+    );
+    let runtime_path_unresolved = resolved_runtime_state_dir.is_err();
+    let resolved_runtime_state_dir = resolved_runtime_state_dir.ok().flatten();
     let bridge = match DesktopBridge::new(cli.state_dir, cli.demo_state_dir) {
         Ok(bridge) => bridge,
         Err(err) => {
@@ -1516,6 +1516,9 @@ fn main() -> ExitCode {
                 sessions_dir: control.sessions_dir.clone(),
                 app_data_dir: control.registry.config_dir().to_path_buf(),
             });
+            if runtime_path_unresolved {
+                observation.mark_runtime_path_unresolved();
+            }
             app.manage(control);
             app.manage(codex_setup);
             app.manage(observation);

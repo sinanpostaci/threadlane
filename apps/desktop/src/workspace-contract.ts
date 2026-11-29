@@ -4491,6 +4491,7 @@ export function normalizeWorkspaceSnapshot(raw: unknown): WorkspaceSnapshot {
     messages,
     chat_work: chatWork,
     bounds: {
+      ...(rawBounds.chat_inventory_incomplete === true ? { chat_inventory_incomplete: true } : {}),
       native_samples_omitted:
         cleanNonNegativeInt(rawBounds.native_samples_omitted, 0) +
         invalidSamplesCount +

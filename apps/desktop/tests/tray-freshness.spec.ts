@@ -425,6 +425,41 @@ function waitRealMs(durationMs: number): Promise<void> {
 }
 
 test.describe('System tray passive sample staleness', () => {
+  test('distinguishes incomplete chat inventory from a healthy empty tray', async ({ page }) => {
+    const base = buildSingleWorkingCoworkerTraySnapshot();
+    const empty = parseWorkspaceSnapshot({
+      ...base,
+      chats: [],
+      native_samples: [],
+      chat_work: [],
+    });
+    const incomplete = parseWorkspaceSnapshot({
+      ...empty,
+      bounds: { ...empty.bounds, chat_inventory_incomplete: true },
+      observation: {
+        ...empty.observation,
+        warnings: ['Skipped unreadable or invalid runtime state database in observation source.'],
+      },
+    });
+    await installControlledDateBeforeLoad(page, base.generated_at_ms);
+    const tauri = await installWorkspaceTauriFixture(page, {
+      workspaceSnapshot: incomplete,
+      windowLabel: 'tray',
+    });
+    await page.goto('/?surface=tray');
+
+    const counts = page.locator('.tl-tray-counts');
+    const emptyState = page.locator('.tl-tray-state-box');
+    await expect(counts).toHaveText('Live status unknown');
+    await expect(emptyState).toContainText('Chat inventory is incomplete. Live status is unavailable.');
+    await expect(emptyState).not.toContainText('No chats recorded yet.');
+
+    await tauri.setWorkspaceSnapshot(empty);
+    await tauri.emitTauriEvent(TRAY_OPEN_EVENT, null);
+    await expect(counts).toHaveText(/0 working.*0 need you/);
+    await expect(emptyState).toContainText('No chats recorded yet.');
+  });
+
   test('ages cached working Coworker state to stale when a 4-second poll read stalls', async ({
     page,
   }) => {

@@ -2144,6 +2144,7 @@ fn sample_sidecar_enforces_reconciliation_repo_disjointness_64kib_and_128_per_so
     let empty_report = read_workspace_native_samples_readonly(&state_dir, None, 1_500)
         .expect("readonly empty scan");
     assert!(empty_report.entries.is_empty());
+    assert!(!empty_report.inventory_incomplete);
     assert!(!native_chat_samples_dir(&state_dir).exists());
 
     // 3. Stale and duplicate sequences are rejected without overwriting newer sample on disk.
@@ -2212,6 +2213,10 @@ fn sample_sidecar_enforces_reconciliation_repo_disjointness_64kib_and_128_per_so
         single_huge_err.error_code(),
         NativeErrorCode::OutputOverflow
     );
+    let partial = read_workspace_native_samples_readonly(&state_dir, None, 3_000)
+        .expect("read around invalid sample");
+    assert_eq!(partial.entries.len(), 1);
+    assert!(partial.inventory_incomplete);
     let _ = fs::remove_file(&huge_path);
 
     // 5. Per-source 128 sample cap (`MAX_WORKSPACE_NATIVE_SAMPLES_PER_SOURCE`) prunes older chats on disk
