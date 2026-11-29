@@ -136,3 +136,13 @@ Static readers open the committed database read-only without creating the
 store or acquiring the legacy writer lock. An interrupted indexed mutation
 that leaves a hot rollback journal requires a normal writer open before a
 static reader can read that database again.
+
+Desktop observation reads at most 500 indexed plan heads per source and uses
+separate bounded exact lookups for plans referenced by Coworker jobs and
+workspace history. Each of these reads has an 8 MiB serialized-plan budget.
+The observer seeks frozen approvals by plan ID and revision, with at most
+1,000 target lookups and 8 MiB of approval payload per source. It detects
+multiple matching approval records before reading their payloads. Omitted
+records produce a partial-observation warning and cannot be displayed as an
+absent or uniquely verified approval. These budgets apply to desktop
+projection. The durable records remain available through scoped store reads.

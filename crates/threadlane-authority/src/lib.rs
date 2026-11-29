@@ -537,6 +537,50 @@ mod tests {
         assert!(db_path.exists());
         let listed = fixture.authority.list_for_binding("binding-0").unwrap();
         assert_eq!(listed, summaries);
+
+        use crate::store::ObservedApproval;
+
+        // Row-count ambiguity must survive even when the byte budget cannot load one body.
+        let unique_request = authority_capacity_request(&fixture, 1, 1, 32);
+        let unique = fixture
+            .authority
+            .approve_at(unique_request.clone(), 99)
+            .unwrap();
+        let mut observer = AuthorityStore::indexed_observer_at(fixture.authority.dir(), 3, 0)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            observer
+                .find(&request.plan_id, request.plan_revision)
+                .unwrap(),
+            ObservedApproval::Ambiguous,
+        ));
+        assert!(!observer.omitted());
+        assert!(matches!(
+            observer
+                .find(&unique_request.plan_id, unique_request.plan_revision)
+                .unwrap(),
+            ObservedApproval::Omitted,
+        ));
+        assert!(observer.omitted());
+        assert!(matches!(
+            observer.find("absent", 1).unwrap(),
+            ObservedApproval::Missing
+        ));
+        assert!(matches!(
+            observer.find("over-count-budget", 1).unwrap(),
+            ObservedApproval::Omitted
+        ));
+        let mut observer = AuthorityStore::indexed_observer_at(fixture.authority.dir(), 1, 4096)
+            .unwrap()
+            .unwrap();
+        let ObservedApproval::Unique(record) = observer
+            .find(&unique_request.plan_id, unique_request.plan_revision)
+            .unwrap()
+        else {
+            panic!("an exact target within both budgets must remain readable");
+        };
+        assert_eq!(record.to_summary(), unique);
     }
 
     #[test]

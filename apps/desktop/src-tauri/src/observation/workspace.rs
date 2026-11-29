@@ -40,7 +40,8 @@ use threadlane_native::decision_badge::{
     project_verified_decision_badge_readonly, DecisionBadgeLookupScope,
 };
 use threadlane_native::native_chat_observation::read_workspace_native_samples_readonly;
-use threadlane_plans::{PlanRevision, PlanStore};
+use threadlane_plans::store::{IndexedPlanObserver, ObservedPlanRevision, PlanObservation};
+use threadlane_plans::{PlanRevision, PlanStatus, PlanStore};
 use tokio::task::JoinSet;
 use tokio::time::{timeout_at, Duration, Instant};
 
@@ -50,7 +51,11 @@ use super::coworker_jobs::load_verified_coworker_ledgers;
 use super::diagnostics::{
     ObservationWarningCollector, WARNING_ORIGIN_JOBS, WARNING_ORIGIN_SNAPSHOT,
 };
-use super::jobs::{is_safe_repository_path, resolve_thread_label, FALLBACK_VERIFIED_PROJECT_LABEL};
+use super::jobs::{
+    is_safe_repository_path, resolve_thread_label, FALLBACK_VERIFIED_PROJECT_LABEL,
+    MAX_PROJECTED_JOBS, MAX_PROJECTED_PLAN_BYTES, WARN_PLAN_LEDGER_INVALID,
+    WARN_PLAN_PROJECTION_PARTIAL,
+};
 use super::sources::SourceSpec;
 use super::{
     physical_store_inode_key, validate_snapshot_request, ObservationService,
@@ -775,8 +780,8 @@ fn project_single_source_workspace(
         .filter_map(|s| Some((s.chat_identity.canonical_key()?, s)))
         .collect();
 
-    // Load frozen plan revisions read-only (without creating `plans.lock`) for safe plan summaries.
-    let plan_revisions_by_key = load_plan_revisions_map_readonly(&spec.plans_dir);
+    // Look up the exact frozen revisions referenced by verified job histories.
+    let mut plan_revisions = WorkspacePlanRevisions::open(&spec.plans_dir);
 
     let stores = WorkspaceHistoryStores::new(&spec.plans_dir)
         .with_authority_dir(&spec.authority_dir)
@@ -818,7 +823,7 @@ fn project_single_source_workspace(
                             identity,
                             &history,
                             coworker_jobs_by_id.get(&job_id),
-                            &plan_revisions_by_key,
+                            &mut plan_revisions,
                             message_candidates,
                         );
                         if native_projected_job_ids.insert(job_id) {
@@ -861,7 +866,7 @@ fn project_single_source_workspace(
                     spec,
                     legacy_job,
                     &candidate_chats,
-                    &plan_revisions_by_key,
+                    &mut plan_revisions,
                 );
                 pending_approval_verified = fallback.is_some();
                 fallback
@@ -942,6 +947,10 @@ fn project_single_source_workspace(
             collect_legacy_job_message_candidates(legacy_job, &legacy_history, message_candidates);
             all_job_histories.push(legacy_history);
         }
+    }
+
+    if let Some(warning) = plan_revisions.warning() {
+        warning_collector.extend_source(source_id, WARNING_ORIGIN_JOBS, [warning.to_owned()]);
     }
 
     // 5. Assemble canonical WorkspaceChatSummary entries (including verified jobless native chats).
@@ -1537,7 +1546,7 @@ fn resolve_legacy_pending_approval_chat(
     spec: &SourceSpec,
     legacy_job: &ObservationJob,
     candidate_chats: &BTreeMap<String, WorkspaceChatIdentity>,
-    plan_revisions_by_key: &BTreeMap<(String, u64), PlanRevision>,
+    plan_revisions: &mut WorkspacePlanRevisions,
 ) -> Option<WorkspaceChatIdentity> {
     if legacy_job.state != ObservationJobState::Planning
         || legacy_job.approval_status != "unapproved"
@@ -1555,7 +1564,7 @@ fn resolve_legacy_pending_approval_chat(
     let binding_id = legacy_job.binding_id.as_deref()?;
     let plan_id = legacy_job.plan_id.as_deref()?;
     let plan_revision_number = legacy_job.plan_revision?;
-    let plan_revision = plan_revisions_by_key.get(&(plan_id.to_string(), plan_revision_number))?;
+    let plan_revision = plan_revisions.get(plan_id, plan_revision_number)?;
     if plan_revision.binding_id != binding_id || !plan_revision.status.is_active_published() {
         return None;
     }
@@ -1648,18 +1657,91 @@ fn load_source_core_states_readonly(spec: &SourceSpec) -> (Vec<ReadonlyCoreState
     (snapshots, inventory_incomplete)
 }
 
-fn load_plan_revisions_map_readonly(plans_dir: &Path) -> BTreeMap<(String, u64), PlanRevision> {
-    match fs::symlink_metadata(plans_dir) {
-        Ok(_) => {}
-        Err(_) => return BTreeMap::new(),
+struct FrozenPlanHeader {
+    binding_id: String,
+    status: PlanStatus,
+    summary: String,
+    created_at_ms: i64,
+}
+
+impl From<PlanRevision> for FrozenPlanHeader {
+    fn from(revision: PlanRevision) -> Self {
+        Self {
+            binding_id: revision.binding_id,
+            status: revision.status,
+            summary: revision.summary,
+            created_at_ms: revision.created_at_ms,
+        }
     }
-    let Ok(revisions) = PlanStore::read_snapshot_readonly_at(plans_dir) else {
-        return BTreeMap::new();
-    };
-    revisions
-        .into_iter()
-        .map(|rev| ((rev.plan_id.clone(), rev.revision), rev))
-        .collect()
+}
+
+#[derive(Default)]
+struct WorkspacePlanRevisions {
+    indexed: Option<IndexedPlanObserver>,
+    cached: BTreeMap<(String, u64), Option<FrozenPlanHeader>>,
+    invalid: bool,
+}
+
+impl WorkspacePlanRevisions {
+    fn open(plans_dir: &Path) -> Self {
+        if matches!(fs::symlink_metadata(plans_dir), Err(err) if err.kind() == ErrorKind::NotFound)
+        {
+            return Self::default();
+        }
+        match PlanStore::observe_readonly_at(
+            plans_dir,
+            2 * MAX_PROJECTED_JOBS,
+            MAX_PROJECTED_PLAN_BYTES,
+        ) {
+            Ok(PlanObservation::Indexed(indexed)) => Self {
+                indexed: Some(indexed),
+                ..Self::default()
+            },
+            Ok(PlanObservation::Legacy(revisions)) => Self {
+                cached: revisions
+                    .into_iter()
+                    .map(|rev| ((rev.plan_id.clone(), rev.revision), Some(rev.into())))
+                    .collect(),
+                ..Self::default()
+            },
+            Err(_) => Self {
+                invalid: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    fn get(&mut self, plan_id: &str, revision: u64) -> Option<&FrozenPlanHeader> {
+        let key = (plan_id.to_owned(), revision);
+        if !self.cached.contains_key(&key) {
+            let reader = self.indexed.as_mut()?;
+            let header = match reader.exact(plan_id, revision) {
+                Ok(ObservedPlanRevision::Found(rev)) => Some(rev.into()),
+                Ok(ObservedPlanRevision::Missing) => None,
+                Ok(ObservedPlanRevision::Omitted) => return None,
+                Err(_) => {
+                    self.invalid = true;
+                    return None;
+                }
+            };
+            self.cached.insert(key.clone(), header);
+        }
+        self.cached.get(&key)?.as_ref()
+    }
+
+    fn warning(&self) -> Option<&'static str> {
+        if self
+            .indexed
+            .as_ref()
+            .is_some_and(IndexedPlanObserver::omitted)
+        {
+            Some(WARN_PLAN_PROJECTION_PARTIAL)
+        } else if self.invalid {
+            Some(WARN_PLAN_LEDGER_INVALID)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2556,7 +2638,7 @@ fn collect_coworker_job_message_candidates(
     identity: &WorkspaceChatIdentity,
     history: &WorkspaceJobHistory,
     raw_job: Option<&CoworkerJobRecord>,
-    plan_revisions_by_key: &BTreeMap<(String, u64), PlanRevision>,
+    plan_revisions: &mut WorkspacePlanRevisions,
     out: &mut Vec<WorkspaceMessageCandidateInput>,
 ) {
     let job_scope = WorkspaceMessageScope {
@@ -2596,7 +2678,7 @@ fn collect_coworker_job_message_candidates(
         &history.links.source_plan_id,
         history.links.source_plan_revision,
     ) {
-        if let Some(plan_rev) = plan_revisions_by_key.get(&(plan_id.clone(), plan_rev_no)) {
+        if let Some(plan_rev) = plan_revisions.get(plan_id, plan_rev_no) {
             if plan_rev.binding_id == identity.binding_id && !plan_rev.summary.trim().is_empty() {
                 let plan_recorded_ms =
                     (plan_rev.created_at_ms > 0).then_some(plan_rev.created_at_ms);

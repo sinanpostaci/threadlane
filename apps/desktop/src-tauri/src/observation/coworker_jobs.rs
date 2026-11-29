@@ -23,7 +23,7 @@ use threadlane_plans::PlanRevision;
 
 use super::jobs::{
     is_safe_repository_path, push_unique_warning, read_bounded_private_file_readonly,
-    resolve_thread_label, sanitize_label_or_fallback, LoadedApprovals,
+    resolve_thread_label, sanitize_label_or_fallback, ApprovalLookup, LoadedApprovals, LoadedPlans,
     FALLBACK_VERIFIED_PROJECT_LABEL,
 };
 use super::requests::{RequestProjection, WorkerObservationLink};
@@ -90,8 +90,8 @@ pub(crate) struct PreparedJournalProjection {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_coworker_jobs_and_dedupe_plans(
     spec: &SourceSpec,
-    latest_plans: &BTreeMap<String, PlanRevision>,
-    approvals_state: &LoadedApprovals,
+    latest_plans: &mut LoadedPlans,
+    approvals_state: &mut LoadedApprovals,
     core_states: &[ReadonlyCoreStateSnapshot],
     legacy_jobs: &mut Vec<ObservationJob>,
     worker_links: &mut [WorkerObservationLink],
@@ -364,8 +364,8 @@ fn project_single_coworker_job(
     ledger: &CoworkerBindingLedger,
     job: &CoworkerJobRecord,
     runtime_state_res: Result<Option<ControllerJobRuntimeState>, ()>,
-    latest_plans: &BTreeMap<String, PlanRevision>,
-    approvals_state: &LoadedApprovals,
+    latest_plans: &mut LoadedPlans,
+    approvals_state: &mut LoadedApprovals,
     core_states: &[ReadonlyCoreStateSnapshot],
     legacy_jobs: &[ObservationJob],
     worker_links: &mut [WorkerObservationLink],
@@ -459,7 +459,22 @@ fn project_single_coworker_job(
     let mut deduped_legacy_plan_id: Option<String> = None;
 
     if let Some((plan_id, plan_rev, _plan_digest)) = plan_ref {
-        if let Some(latest_plan) = latest_plans.get(plan_id) {
+        let latest = match latest_plans.latest(plan_id) {
+            Ok(plan) => plan,
+            Err(()) => {
+                push_unique_warning(warnings, WARN_COWORKER_ENTRY_INVALID);
+                return unknown_coworker_job_outcome(
+                    spec,
+                    job,
+                    title,
+                    summary,
+                    project_label,
+                    project_path,
+                    thread_label,
+                );
+            }
+        };
+        if let Some(latest_plan) = latest {
             if latest_plan.binding_id != job.binding_id {
                 push_unique_warning(warnings, WARN_COWORKER_ENTRY_INVALID);
                 return unknown_coworker_job_outcome(
@@ -479,45 +494,23 @@ fn project_single_coworker_job(
     }
 
     if let Some(ref linkage) = job.approval_linkage {
-        if approvals_state.ledger_corrupt {
-            return unknown_coworker_job_outcome(
-                spec,
-                job,
-                title,
-                summary,
-                project_label,
-                project_path,
-                thread_label,
-            );
-        }
-        let target = (linkage.plan_id.clone(), linkage.plan_revision);
-        if approvals_state.corrupt_targets.contains(&target)
-            || approvals_state.corrupt_plan_ids.contains(&linkage.plan_id)
-        {
-            return unknown_coworker_job_outcome(
-                spec,
-                job,
-                title,
-                summary,
-                project_label,
-                project_path,
-                thread_label,
-            );
-        }
-        if let Some(candidates) = approvals_state.valid_by_target.get(&target) {
-            if candidates.len() != 1 {
-                push_unique_warning(warnings, WARN_COWORKER_ENTRY_INVALID);
-                return unknown_coworker_job_outcome(
-                    spec,
-                    job,
-                    title,
-                    summary,
-                    project_label,
-                    project_path,
-                    thread_label,
-                );
-            }
-            let record = &candidates[0];
+        let record =
+            match approvals_state.for_target(&linkage.plan_id, linkage.plan_revision, warnings) {
+                ApprovalLookup::NoneFound => None,
+                ApprovalLookup::Unique(record) => Some(record),
+                ApprovalLookup::ConflictingOrInvalid => {
+                    return unknown_coworker_job_outcome(
+                        spec,
+                        job,
+                        title,
+                        summary,
+                        project_label,
+                        project_path,
+                        thread_label,
+                    );
+                }
+            };
+        if let Some(record) = record {
             if record.approval_id != linkage.approval_id
                 || record.subject_digest != linkage.approval_subject_digest
                 || record.binding_id != job.binding_id

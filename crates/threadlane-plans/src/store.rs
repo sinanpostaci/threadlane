@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
-use rusqlite::{params, types::ValueRef, Connection};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PlanError;
@@ -68,6 +68,129 @@ pub struct PlanStore {
     ledger_path: PathBuf,
     lock_path: PathBuf,
     in_process_lock: Mutex<()>,
+}
+
+/// Private indexed reader for desktop observation. Limits counts and serialized bytes read,
+/// independently of the capacity of the underlying durable store.
+#[doc(hidden)]
+pub struct IndexedPlanObserver {
+    conn: Connection,
+    remaining_reads: usize,
+    remaining_bytes: usize,
+    omitted: bool,
+}
+
+/// A coherent observation opening of either ledger format.
+#[doc(hidden)]
+pub enum PlanObservation {
+    Legacy(Vec<PlanRevision>),
+    Indexed(IndexedPlanObserver),
+}
+
+/// A lookup result that distinguishes omitted records from absent records.
+#[doc(hidden)]
+pub enum ObservedPlanRevision {
+    Found(PlanRevision),
+    Missing,
+    Omitted,
+}
+
+impl IndexedPlanObserver {
+    pub fn omitted(&self) -> bool {
+        self.omitted
+    }
+
+    /// Seeks successive plan IDs using the primary key. Historical payloads are skipped.
+    pub fn first_heads(&mut self, limit: usize) -> Result<Vec<PlanRevision>, PlanError> {
+        let mut heads = Vec::new();
+        let mut after = String::new();
+        for _ in 0..limit {
+            let Some(plan_id) = self.next_plan_id(&after)? else {
+                return Ok(heads);
+            };
+            if let ObservedPlanRevision::Found(head) = self.latest(&plan_id)? {
+                heads.push(head);
+            }
+            after = plan_id;
+        }
+        self.omitted |= self.next_plan_id(&after)?.is_some();
+        Ok(heads)
+    }
+
+    pub fn latest(&mut self, plan_id: &str) -> Result<ObservedPlanRevision, PlanError> {
+        self.read(plan_id, None)
+    }
+
+    pub fn exact(
+        &mut self,
+        plan_id: &str,
+        revision: u64,
+    ) -> Result<ObservedPlanRevision, PlanError> {
+        validate_js_safe_revision("revision", revision)?;
+        self.read(plan_id, Some(revision))
+    }
+
+    fn next_plan_id(&self, after: &str) -> Result<Option<String>, PlanError> {
+        let id: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT CASE WHEN length(CAST(plan_id AS BLOB)) <= ?2 THEN plan_id END
+             FROM plan_revisions WHERE plan_id > ?1 ORDER BY plan_id LIMIT 1",
+            )
+            .map_err(LedgerError::from)?
+            .query_row(params![after, crate::MAX_ID_LEN as i64], |row| row.get(0))
+            .optional()
+            .map_err(LedgerError::from)?;
+        Ok(id)
+    }
+
+    fn read(
+        &mut self,
+        plan_id: &str,
+        revision: Option<u64>,
+    ) -> Result<ObservedPlanRevision, PlanError> {
+        validate_identifier("plan_id", plan_id)?;
+        let Some(remaining) = self.remaining_reads.checked_sub(1) else {
+            self.omitted = true;
+            return Ok(ObservedPlanRevision::Omitted);
+        };
+        self.remaining_reads = remaining;
+        let query = if revision.is_some() {
+            "SELECT binding_id, revision, length(payload),
+                    CASE WHEN length(payload) <= ?1 THEN payload END
+             FROM plan_revisions WHERE plan_id = ?2 AND revision = ?3"
+        } else {
+            "SELECT binding_id, revision, length(payload),
+                    CASE WHEN length(payload) <= ?1 THEN payload END
+             FROM plan_revisions WHERE plan_id = ?2 ORDER BY revision DESC LIMIT 1"
+        };
+        let mut stmt = self.conn.prepare_cached(query).map_err(LedgerError::from)?;
+        let remaining_bytes = self.remaining_bytes.min(MAX_ROW_BYTES) as i64;
+        let mut rows = match revision {
+            Some(revision) => stmt.query(params![remaining_bytes, plan_id, revision]),
+            None => stmt.query(params![remaining_bytes, plan_id]),
+        }
+        .map_err(LedgerError::from)?;
+        let Some(row) = rows.next().map_err(LedgerError::from)? else {
+            return Ok(ObservedPlanRevision::Missing);
+        };
+        let binding_id: String = row.get(0).map_err(LedgerError::from)?;
+        let revision: u64 = row.get(1).map_err(LedgerError::from)?;
+        let size: usize = row.get(2).map_err(LedgerError::from)?;
+        if size > MAX_ROW_BYTES {
+            return Err(PlanError::CorruptStore(
+                "oversized indexed plan revision".into(),
+            ));
+        }
+        let ValueRef::Blob(payload) = row.get_ref(3).map_err(LedgerError::from)? else {
+            self.omitted = true;
+            return Ok(ObservedPlanRevision::Omitted);
+        };
+        self.remaining_bytes -= size;
+        let decoded = decode_indexed_revision(plan_id, &binding_id, revision, payload)?;
+        validate_plan_revision(&decoded).map_err(|err| PlanError::CorruptStore(err.to_string()))?;
+        Ok(ObservedPlanRevision::Found(decoded))
+    }
 }
 
 struct ExclusiveLockGuard {
@@ -145,6 +268,40 @@ impl PlanStore {
     ) -> Result<Vec<PlanRevision>, PlanError> {
         let path = readonly_ledger_path(dir.as_ref())?;
         read_revisions(&path, PlanSelection::All)
+    }
+
+    /// Opens the indexed desktop observer if the store has converted. Legacy reads are handled
+    /// separately so the desktop can preserve its existing partial JSON projection.
+    #[doc(hidden)]
+    pub fn indexed_observer_at(
+        dir: &Path,
+        max_reads: usize,
+        max_bytes: usize,
+    ) -> Result<Option<IndexedPlanObserver>, PlanError> {
+        let path = readonly_ledger_path(dir)?;
+        if !matches!(LedgerFile::open(&path)?, LedgerFile::Indexed) {
+            return Ok(None);
+        }
+        open_indexed_observer(&path, max_reads, max_bytes).map(Some)
+    }
+
+    /// Opens a bounded desktop reader against the same format observed on the ledger descriptor.
+    #[doc(hidden)]
+    pub fn observe_readonly_at(
+        dir: &Path,
+        max_reads: usize,
+        max_bytes: usize,
+    ) -> Result<PlanObservation, PlanError> {
+        let path = readonly_ledger_path(dir)?;
+        match LedgerFile::open(&path)? {
+            LedgerFile::Missing => Ok(PlanObservation::Legacy(Vec::new())),
+            LedgerFile::Legacy(file) => {
+                Ok(PlanObservation::Legacy(read_legacy(file, &path)?.revisions))
+            }
+            LedgerFile::Indexed => {
+                open_indexed_observer(&path, max_reads, max_bytes).map(PlanObservation::Indexed)
+            }
+        }
     }
 
     /// Reads a binding's plan histories without creating or acquiring `plans.lock`.
@@ -323,6 +480,19 @@ impl PlanStore {
     }
 }
 
+fn open_indexed_observer(
+    path: &Path,
+    max_reads: usize,
+    max_bytes: usize,
+) -> Result<IndexedPlanObserver, PlanError> {
+    Ok(IndexedPlanObserver {
+        conn: indexed_ledger::open_index(path, APPLICATION_ID, false)?,
+        remaining_reads: max_reads,
+        remaining_bytes: max_bytes,
+        omitted: false,
+    })
+}
+
 fn readonly_ledger_path(dir: &Path) -> Result<PathBuf, PlanError> {
     ensure_platform_supported()?;
     let dir = resolve_clean_path(dir, "plan store directory")?;
@@ -445,23 +615,32 @@ fn read_indexed(
                 "invalid or oversized indexed plan revision".into(),
             ));
         };
-        let decoded: PlanRevision = serde_json::from_slice(payload).map_err(|err| {
-            PlanError::CorruptStore(format!("invalid indexed plan revision: {err}"))
-        })?;
-        if (
-            decoded.plan_id.as_str(),
-            decoded.binding_id.as_str(),
-            decoded.revision,
-        ) != (plan_id.as_str(), binding_id.as_str(), revision)
-        {
-            return Err(PlanError::CorruptStore(
-                "indexed plan revision key mismatch".into(),
-            ));
-        }
+        let decoded = decode_indexed_revision(&plan_id, &binding_id, revision, payload)?;
         ledger.revisions.push(decoded);
     }
     validate_and_normalize_ledger(&mut ledger)?;
     Ok(ledger)
+}
+
+fn decode_indexed_revision(
+    plan_id: &str,
+    binding_id: &str,
+    revision: u64,
+    payload: &[u8],
+) -> Result<PlanRevision, PlanError> {
+    let decoded: PlanRevision = serde_json::from_slice(payload)
+        .map_err(|err| PlanError::CorruptStore(format!("invalid indexed plan revision: {err}")))?;
+    if (
+        decoded.plan_id.as_str(),
+        decoded.binding_id.as_str(),
+        decoded.revision,
+    ) != (plan_id, binding_id, revision)
+    {
+        return Err(PlanError::CorruptStore(
+            "indexed plan revision key mismatch".into(),
+        ));
+    }
+    Ok(decoded)
 }
 
 fn write_indexed_revision(conn: &Connection, revision: &PlanRevision) -> Result<(), PlanError> {

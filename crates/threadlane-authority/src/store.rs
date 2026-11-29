@@ -49,9 +49,12 @@ const APPROVAL_SCHEMA: &str = "
         approval_id TEXT NOT NULL UNIQUE,
         subject_digest TEXT NOT NULL UNIQUE,
         binding_id TEXT NOT NULL,
+        plan_id TEXT NOT NULL,
+        plan_revision INTEGER NOT NULL CHECK(plan_revision > 0),
         payload BLOB NOT NULL
     ) STRICT;
     CREATE INDEX approvals_by_binding ON approvals (binding_id, storage_order);
+    CREATE INDEX approvals_by_target ON approvals (plan_id, plan_revision, storage_order);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +96,108 @@ pub struct AuthorityStore {
     registry: Arc<RegistryStore>,
     plans: Arc<PlanStore>,
     in_process_lock: Mutex<()>,
+}
+
+/// Read-only indexed authority lookup for desktop observation.
+#[doc(hidden)]
+pub struct IndexedApprovalObserver {
+    conn: Connection,
+    path: PathBuf,
+    remaining_targets: usize,
+    remaining_bytes: usize,
+    omitted: bool,
+}
+
+/// Observation states for an exact frozen plan revision.
+#[doc(hidden)]
+pub enum ObservedApproval {
+    Unique(Box<ApprovalRecord>),
+    Missing,
+    Ambiguous,
+    Omitted,
+}
+
+impl IndexedApprovalObserver {
+    pub fn omitted(&self) -> bool {
+        self.omitted
+    }
+
+    pub fn find(
+        &mut self,
+        plan_id: &str,
+        revision: u64,
+    ) -> Result<ObservedApproval, AuthorityError> {
+        validate_identifier("plan_id", plan_id)?;
+        validate_revision("plan_revision", revision)?;
+        let Some(remaining) = self.remaining_targets.checked_sub(1) else {
+            self.omitted = true;
+            return Ok(ObservedApproval::Omitted);
+        };
+        self.remaining_targets = remaining;
+        let sql_err = |err: rusqlite::Error| map_ledger_error(&self.path, err.into());
+        let tx = self.conn.transaction().map_err(sql_err)?;
+        let first_order = {
+            let mut statement = tx
+                .prepare_cached(
+                    "SELECT storage_order FROM approvals
+                 WHERE plan_id = ?1 AND plan_revision = ?2 ORDER BY storage_order LIMIT 2",
+                )
+                .map_err(sql_err)?;
+            let mut rows = statement
+                .query(params![plan_id, revision])
+                .map_err(sql_err)?;
+            let Some(row) = rows.next().map_err(sql_err)? else {
+                return Ok(ObservedApproval::Missing);
+            };
+            let first: i64 = row.get(0).map_err(sql_err)?;
+            if rows.next().map_err(sql_err)?.is_some() {
+                return Ok(ObservedApproval::Ambiguous);
+            }
+            first
+        };
+        let mut statement = tx
+            .prepare_cached(
+                "SELECT approval_id, subject_digest, binding_id, length(payload),
+                    CASE WHEN length(payload) <= ?2 THEN payload END
+             FROM approvals WHERE storage_order = ?1",
+            )
+            .map_err(sql_err)?;
+        let budget = self.remaining_bytes.min(MAX_ROW_BYTES) as i64;
+        let mut rows = statement
+            .query(params![first_order, budget])
+            .map_err(sql_err)?;
+        let row = rows.next().map_err(sql_err)?.ok_or_else(|| {
+            map_ledger_error(
+                &self.path,
+                LedgerError::Format("indexed approval target disappeared".into()),
+            )
+        })?;
+        let id: String = row.get(0).map_err(sql_err)?;
+        let digest: String = row.get(1).map_err(sql_err)?;
+        let binding_id: String = row.get(2).map_err(sql_err)?;
+        let size: usize = row.get(3).map_err(sql_err)?;
+        if size > MAX_ROW_BYTES {
+            return Err(map_ledger_error(
+                &self.path,
+                LedgerError::Format("oversized indexed approval record".into()),
+            ));
+        }
+        let ValueRef::Blob(payload) = row.get_ref(4).map_err(sql_err)? else {
+            self.omitted = true;
+            return Ok(ObservedApproval::Omitted);
+        };
+        self.remaining_bytes -= size;
+        let record = decode_indexed_approval(
+            &self.path,
+            &id,
+            &digest,
+            &binding_id,
+            plan_id,
+            revision,
+            payload,
+        )?;
+        Ok(ObservedApproval::Unique(Box::new(record)))
+    }
 }
 
 impl AuthorityStore {
@@ -600,6 +705,33 @@ impl AuthorityStore {
         let approvals_path = dir_path.join(APPROVALS_FILE_NAME);
         AuthorityLedger::open(&approvals_path, false)?
             .records(&approvals_path, ApprovalSelection::All)
+    }
+
+    /// Opens a bounded observer if the approval store has converted. Legacy reads are handled
+    /// separately so the desktop can preserve its existing partial JSON projection.
+    #[doc(hidden)]
+    pub fn indexed_observer_at(
+        dir: &Path,
+        max_targets: usize,
+        max_bytes: usize,
+    ) -> Result<Option<IndexedApprovalObserver>, AuthorityError> {
+        let dir = validate_existing_private_authority_dir(dir)?;
+        let path = dir.join(APPROVALS_FILE_NAME);
+        if !matches!(
+            LedgerFile::open(&path).map_err(|err| map_ledger_error(&path, err))?,
+            LedgerFile::Indexed
+        ) {
+            return Ok(None);
+        }
+        let conn = indexed_ledger::open_index(&path, APPLICATION_ID, false)
+            .map_err(|err| map_ledger_error(&path, err))?;
+        Ok(Some(IndexedApprovalObserver {
+            conn,
+            path,
+            remaining_targets: max_targets,
+            remaining_bytes: max_bytes,
+            omitted: false,
+        }))
     }
 
     /// Reads a binding's approval records without creating or acquiring `authority.lock`.
@@ -1395,7 +1527,7 @@ impl AuthorityLedger {
             ApprovalSelection::Identity(_, _) => "WHERE approval_id = ?2 OR subject_digest = ?3",
         };
         let query = format!(
-            "SELECT approval_id, subject_digest, binding_id,
+            "SELECT approval_id, subject_digest, binding_id, plan_id, plan_revision,
                     CASE WHEN length(payload) <= ?1 THEN payload END
              FROM approvals {clause} ORDER BY storage_order"
         );
@@ -1415,30 +1547,23 @@ impl AuthorityLedger {
             let id: String = row.get(0).map_err(sql_err)?;
             let digest: String = row.get(1).map_err(sql_err)?;
             let binding_id: String = row.get(2).map_err(sql_err)?;
-            let ValueRef::Blob(payload) = row.get_ref(3).map_err(sql_err)? else {
+            let plan_id: String = row.get(3).map_err(sql_err)?;
+            let plan_revision: u64 = row.get(4).map_err(sql_err)?;
+            let ValueRef::Blob(payload) = row.get_ref(5).map_err(sql_err)? else {
                 return Err(map_ledger_error(
                     path,
                     LedgerError::Format("invalid or oversized indexed approval record".into()),
                 ));
             };
-            let record: ApprovalRecord = serde_json::from_slice(payload).map_err(|err| {
-                map_ledger_error(
-                    path,
-                    LedgerError::Format(format!("invalid indexed approval: {err}")),
-                )
-            })?;
-            if (
-                record.approval_id.as_str(),
-                record.subject_digest.as_str(),
-                record.binding_id.as_str(),
-            ) != (id.as_str(), digest.as_str(), binding_id.as_str())
-            {
-                return Err(map_ledger_error(
-                    path,
-                    LedgerError::Format("indexed approval record key mismatch".into()),
-                ));
-            }
-            verify_approval_record_integrity(&record, path)?;
+            let record = decode_indexed_approval(
+                path,
+                &id,
+                &digest,
+                &binding_id,
+                &plan_id,
+                plan_revision,
+                payload,
+            )?;
             records.push(record);
         }
         Ok(records)
@@ -1475,6 +1600,38 @@ impl AuthorityLedger {
     }
 }
 
+fn decode_indexed_approval(
+    path: &Path,
+    id: &str,
+    digest: &str,
+    binding_id: &str,
+    plan_id: &str,
+    plan_revision: u64,
+    payload: &[u8],
+) -> Result<ApprovalRecord, AuthorityError> {
+    let record: ApprovalRecord = serde_json::from_slice(payload).map_err(|err| {
+        map_ledger_error(
+            path,
+            LedgerError::Format(format!("invalid indexed approval: {err}")),
+        )
+    })?;
+    if (
+        record.approval_id.as_str(),
+        record.subject_digest.as_str(),
+        record.binding_id.as_str(),
+        record.plan_id.as_str(),
+        record.plan_revision,
+    ) != (id, digest, binding_id, plan_id, plan_revision)
+    {
+        return Err(map_ledger_error(
+            path,
+            LedgerError::Format("indexed approval record key mismatch".into()),
+        ));
+    }
+    verify_approval_record_integrity(&record, path)?;
+    Ok(record)
+}
+
 fn insert_indexed_approval(conn: &Connection, record: &ApprovalRecord) -> Result<(), LedgerError> {
     let payload = serde_json::to_vec(record).map_err(|err| LedgerError::Format(err.to_string()))?;
     if payload.len() > MAX_ROW_BYTES {
@@ -1483,12 +1640,14 @@ fn insert_indexed_approval(conn: &Connection, record: &ApprovalRecord) -> Result
         ));
     }
     conn.execute(
-        "INSERT INTO approvals (approval_id, subject_digest, binding_id, payload)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO approvals (approval_id, subject_digest, binding_id, plan_id, plan_revision, payload)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             record.approval_id,
             record.subject_digest,
             record.binding_id,
+            record.plan_id,
+            record.plan_revision,
             payload
         ],
     )?;

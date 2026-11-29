@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use serde::Deserialize;
+use threadlane_authority::store::{IndexedApprovalObserver, ObservedApproval};
 use threadlane_authority::{
     verify_approval_record_integrity, ApprovalRecord, ApprovedTaskRecord, AuthorityStore,
     APPROVALS_FILE_NAME, AUTHORITY_SCHEMA_VERSION, MAX_APPROVALS_IN_STORE,
@@ -24,6 +26,7 @@ use threadlane_host::{
     TASK_RECEIPTS_FILENAME, WORK_AREA_SUBDIR,
 };
 use threadlane_plans::indexed_ledger::LedgerFile;
+use threadlane_plans::store::{IndexedPlanObserver, ObservedPlanRevision};
 use threadlane_plans::{
     validate_plan_revision, PlanRevision, PlanStatus, PlanStore, PlanTask, MAX_PLAN_STORE_BYTES,
     MAX_REVISIONS_PER_PLAN, PLAN_STORE_SCHEMA_VERSION,
@@ -35,6 +38,14 @@ use super::sources::SourceSpec;
 
 /// Maximum number of projected jobs returned per observation source.
 pub(crate) const MAX_PROJECTED_JOBS: usize = 500;
+// Separate serialized byte budgets for job heads, exact plan references, and approval targets.
+pub(super) const MAX_PROJECTED_PLAN_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROJECTED_APPROVAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROJECTED_APPROVAL_TARGETS: usize = 2 * MAX_PROJECTED_JOBS;
+pub(super) const WARN_PLAN_PROJECTION_PARTIAL: &str =
+    "Some plan records exceed the observation read budget.";
+const WARN_APPROVAL_PROJECTION_PARTIAL: &str =
+    "Some approval records exceed the observation read budget.";
 
 const PLANS_LEDGER_FILE_NAME: &str = "plans.json";
 const CORE_STATE_DB_FILE_NAME: &str = "state.db";
@@ -43,7 +54,7 @@ const GENERIC_PROJECT_LABEL: &str = "Unbound Project";
 pub(super) const FALLBACK_VERIFIED_PROJECT_LABEL: &str = "Project";
 const REDACTED_SUMMARY_MARKER: &str = "[redacted sensitive metadata]";
 
-const WARN_PLAN_LEDGER_INVALID: &str =
+pub(super) const WARN_PLAN_LEDGER_INVALID: &str =
     "Skipped unreadable or invalid plan ledger in observation source.";
 const WARN_PLAN_ENTRY_INVALID: &str =
     "Skipped malformed or invalid plan revision entry in observation source.";
@@ -65,7 +76,6 @@ pub(crate) struct JobProjection {
     pub(crate) worker_links: Vec<WorkerObservationLink>,
     pub(crate) core_states: Vec<ReadonlyCoreStateSnapshot>,
     pub(crate) coworker_scopes: BTreeMap<String, VerifiedCoworkerJobScope>,
-    pub(crate) latest_plans: BTreeMap<String, PlanRevision>,
     pub(crate) warnings: Vec<String>,
     pub(crate) jobs_has_more: bool,
 }
@@ -85,9 +95,9 @@ struct RawApprovalLedgerEnvelope {
 }
 
 #[derive(Debug, Clone)]
-enum ApprovalLookup {
+pub(super) enum ApprovalLookup {
     NoneFound,
-    Unique(Box<ApprovalRecord>),
+    Unique(Rc<ApprovalRecord>),
     ConflictingOrInvalid,
 }
 
@@ -151,19 +161,20 @@ pub(crate) fn project_jobs(spec: &SourceSpec) -> JobProjection {
         }
     }
 
-    let latest_plans = load_latest_plan_revisions(&spec.plans_dir, &mut projection.warnings);
-    let approvals_state = load_verified_approvals(&spec.authority_dir, &mut projection.warnings);
+    let mut latest_plans = load_latest_plan_revisions(&spec.plans_dir, &mut projection.warnings);
+    let mut approvals_state =
+        load_verified_approvals(&spec.authority_dir, &mut projection.warnings);
 
-    let mut all_jobs = Vec::with_capacity(latest_plans.len());
+    let mut all_jobs = Vec::with_capacity(latest_plans.revisions.len());
     let mut candidate_links = Vec::new();
     let mut worker_id_owners: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let mut conflicted_worker_ids: BTreeSet<String> = BTreeSet::new();
 
-    for latest_plan in latest_plans.values() {
+    for latest_plan in latest_plans.revisions.values() {
         let (job, job_links) = project_single_plan_job(
             spec,
             latest_plan,
-            &approvals_state,
+            &mut approvals_state,
             &mut projection.core_states,
             &mut seen_runtime_dirs,
             &mut worker_id_owners,
@@ -188,15 +199,22 @@ pub(crate) fn project_jobs(spec: &SourceSpec) -> JobProjection {
 
     project_coworker_jobs_and_dedupe_plans(
         spec,
-        &latest_plans,
-        &approvals_state,
+        &mut latest_plans,
+        &mut approvals_state,
         &projection.core_states,
         &mut all_jobs,
         &mut deduped_links,
         &mut projection.coworker_scopes,
         &mut projection.warnings,
     );
-    projection.latest_plans = latest_plans;
+    if latest_plans.omitted() {
+        projection.jobs_has_more = true;
+        push_unique_warning(&mut projection.warnings, WARN_PLAN_PROJECTION_PARTIAL);
+    }
+    if approvals_state.omitted() {
+        projection.jobs_has_more = true;
+        push_unique_warning(&mut projection.warnings, WARN_APPROVAL_PROJECTION_PARTIAL);
+    }
 
     if all_jobs.is_empty() {
         return projection;
@@ -384,42 +402,106 @@ fn extract_raw_u64_field(value: &serde_json::Value, key: &str) -> Option<u64> {
     threadlane_plans::validate_js_safe_revision("revision", rev).ok()
 }
 
-fn load_latest_plan_revisions(
-    plans_dir: &Path,
+#[derive(Default)]
+pub(super) struct LoadedPlans {
+    revisions: BTreeMap<String, PlanRevision>,
+    // Coworker jobs can reference plans outside the legacy job display prefix.
+    references: Option<IndexedPlanObserver>,
+    missing: BTreeSet<String>,
+    omitted_heads: bool,
+    indexed_failed: bool,
+}
+
+impl LoadedPlans {
+    pub(super) fn latest(&mut self, plan_id: &str) -> Result<Option<&PlanRevision>, ()> {
+        if self.indexed_failed {
+            return Err(());
+        }
+        if !self.revisions.contains_key(plan_id) && !self.missing.contains(plan_id) {
+            if let Some(reader) = &mut self.references {
+                match reader.latest(plan_id).map_err(|_| ())? {
+                    ObservedPlanRevision::Found(rev) if rev.status != PlanStatus::Superseded => {
+                        self.revisions.insert(plan_id.to_owned(), rev);
+                    }
+                    ObservedPlanRevision::Missing => {
+                        self.missing.insert(plan_id.to_owned());
+                    }
+                    ObservedPlanRevision::Found(_) | ObservedPlanRevision::Omitted => {
+                        return Err(())
+                    }
+                }
+            }
+        }
+        Ok(self.revisions.get(plan_id))
+    }
+
+    fn omitted(&self) -> bool {
+        self.omitted_heads
+            || self
+                .references
+                .as_ref()
+                .is_some_and(IndexedPlanObserver::omitted)
+    }
+}
+
+fn load_latest_plan_revisions(plans_dir: &Path, warnings: &mut Vec<String>) -> LoadedPlans {
+    match read_observation_ledger(plans_dir, PLANS_LEDGER_FILE_NAME, MAX_PLAN_STORE_BYTES) {
+        Ok(ObservedLedger::Legacy(bytes)) => LoadedPlans {
+            revisions: load_legacy_latest_plan_revisions(&bytes, warnings),
+            ..LoadedPlans::default()
+        },
+        Ok(ObservedLedger::Missing) => LoadedPlans::default(),
+        Ok(ObservedLedger::Indexed) => {
+            let indexed = (|| {
+                let mut heads = PlanStore::indexed_observer_at(
+                    plans_dir,
+                    MAX_PROJECTED_JOBS,
+                    MAX_PROJECTED_PLAN_BYTES,
+                )
+                .map_err(|_| ())?
+                .ok_or(())?;
+                let references = PlanStore::indexed_observer_at(
+                    plans_dir,
+                    MAX_PROJECTED_JOBS,
+                    MAX_PROJECTED_PLAN_BYTES,
+                )
+                .map_err(|_| ())?
+                .ok_or(())?;
+                let mut revisions = BTreeMap::new();
+                for rev in heads.first_heads(MAX_PROJECTED_JOBS).map_err(|_| ())? {
+                    if rev.status == PlanStatus::Superseded {
+                        push_unique_warning(warnings, WARN_PLAN_ENTRY_INVALID);
+                    } else {
+                        revisions.insert(rev.plan_id.clone(), rev);
+                    }
+                }
+                Ok::<_, ()>(LoadedPlans {
+                    revisions,
+                    references: Some(references),
+                    omitted_heads: heads.omitted(),
+                    ..LoadedPlans::default()
+                })
+            })();
+            indexed.unwrap_or_else(|()| {
+                push_unique_warning(warnings, WARN_PLAN_LEDGER_INVALID);
+                LoadedPlans {
+                    indexed_failed: true,
+                    ..LoadedPlans::default()
+                }
+            })
+        }
+        Err(()) => {
+            push_unique_warning(warnings, WARN_PLAN_LEDGER_INVALID);
+            LoadedPlans::default()
+        }
+    }
+}
+
+fn load_legacy_latest_plan_revisions(
+    bytes: &[u8],
     warnings: &mut Vec<String>,
 ) -> BTreeMap<String, PlanRevision> {
-    let bytes =
-        match read_observation_ledger(plans_dir, PLANS_LEDGER_FILE_NAME, MAX_PLAN_STORE_BYTES) {
-            Ok(ObservedLedger::Legacy(bytes)) => bytes,
-            Ok(ObservedLedger::Missing) => return BTreeMap::new(),
-            Ok(ObservedLedger::Indexed) => {
-                let revisions = match PlanStore::read_snapshot_readonly_at(plans_dir) {
-                    Ok(revisions) => revisions,
-                    Err(_) => {
-                        push_unique_warning(warnings, WARN_PLAN_LEDGER_INVALID);
-                        return BTreeMap::new();
-                    }
-                };
-                let mut latest = BTreeMap::new();
-                for revision in revisions {
-                    latest.insert(revision.plan_id.clone(), revision);
-                }
-                latest.retain(|_, revision| {
-                    if revision.status == PlanStatus::Superseded {
-                        push_unique_warning(warnings, WARN_PLAN_ENTRY_INVALID);
-                        return false;
-                    }
-                    true
-                });
-                return latest;
-            }
-            Err(()) => {
-                push_unique_warning(warnings, WARN_PLAN_LEDGER_INVALID);
-                return BTreeMap::new();
-            }
-        };
-
-    let envelope: RawPlanLedgerEnvelope = match serde_json::from_slice(&bytes) {
+    let envelope: RawPlanLedgerEnvelope = match serde_json::from_slice(bytes) {
         Ok(env) => env,
         Err(_) => {
             push_unique_warning(warnings, WARN_PLAN_LEDGER_INVALID);
@@ -507,10 +589,67 @@ fn load_latest_plan_revisions(
 
 #[derive(Default)]
 pub(super) struct LoadedApprovals {
-    pub(super) ledger_corrupt: bool,
-    pub(super) valid_by_target: BTreeMap<(String, u64), Vec<ApprovalRecord>>,
-    pub(super) corrupt_targets: BTreeSet<(String, u64)>,
-    pub(super) corrupt_plan_ids: BTreeSet<String>,
+    ledger_corrupt: bool,
+    valid_by_target: BTreeMap<(String, u64), Vec<ApprovalRecord>>,
+    corrupt_targets: BTreeSet<(String, u64)>,
+    corrupt_plan_ids: BTreeSet<String>,
+    indexed: Option<IndexedApprovalProjection>,
+}
+
+struct IndexedApprovalProjection {
+    observer: IndexedApprovalObserver,
+    checked: BTreeMap<(String, u64), ApprovalLookup>,
+}
+
+impl LoadedApprovals {
+    pub(super) fn for_target(
+        &mut self,
+        plan_id: &str,
+        revision: u64,
+        warnings: &mut Vec<String>,
+    ) -> ApprovalLookup {
+        let target = (plan_id.to_owned(), revision);
+        if self.ledger_corrupt
+            || self.corrupt_targets.contains(&target)
+            || self.corrupt_plan_ids.contains(plan_id)
+        {
+            return ApprovalLookup::ConflictingOrInvalid;
+        }
+        if let Some(ref mut indexed) = self.indexed {
+            if let Some(cached) = indexed.checked.get(&target) {
+                return cached.clone();
+            }
+            let result = match indexed.observer.find(plan_id, revision) {
+                Ok(ObservedApproval::Missing) => ApprovalLookup::NoneFound,
+                Ok(ObservedApproval::Unique(record))
+                    if is_safe_repository_path(&record.repository_path) =>
+                {
+                    ApprovalLookup::Unique(Rc::from(record))
+                }
+                Ok(ObservedApproval::Omitted) => return ApprovalLookup::ConflictingOrInvalid,
+                Ok(ObservedApproval::Unique(_) | ObservedApproval::Ambiguous) | Err(_) => {
+                    push_unique_warning(warnings, WARN_APPROVAL_ENTRY_INVALID);
+                    ApprovalLookup::ConflictingOrInvalid
+                }
+            };
+            indexed.checked.insert(target, result.clone());
+            return result;
+        }
+        match self.valid_by_target.get(&target).map(Vec::as_slice) {
+            None => ApprovalLookup::NoneFound,
+            Some([record]) => ApprovalLookup::Unique(Rc::new(record.clone())),
+            Some(_) => {
+                push_unique_warning(warnings, WARN_APPROVAL_ENTRY_INVALID);
+                ApprovalLookup::ConflictingOrInvalid
+            }
+        }
+    }
+
+    fn omitted(&self) -> bool {
+        self.indexed
+            .as_ref()
+            .is_some_and(|reader| reader.observer.omitted())
+    }
 }
 
 fn load_verified_approvals(authority_dir: &Path, warnings: &mut Vec<String>) -> LoadedApprovals {
@@ -522,39 +661,34 @@ fn load_verified_approvals(authority_dir: &Path, warnings: &mut Vec<String>) -> 
         Ok(ObservedLedger::Legacy(bytes)) => bytes,
         Ok(ObservedLedger::Missing) => return LoadedApprovals::default(),
         Ok(ObservedLedger::Indexed) => {
-            let records = match AuthorityStore::read_snapshot_readonly_at(authority_dir) {
-                Ok(records) => records,
-                Err(_) => {
+            match AuthorityStore::indexed_observer_at(
+                authority_dir,
+                MAX_PROJECTED_APPROVAL_TARGETS,
+                MAX_PROJECTED_APPROVAL_BYTES,
+            ) {
+                Ok(Some(observer)) => {
+                    return LoadedApprovals {
+                        indexed: Some(IndexedApprovalProjection {
+                            observer,
+                            checked: BTreeMap::new(),
+                        }),
+                        ..LoadedApprovals::default()
+                    }
+                }
+                Ok(None) | Err(_) => {
                     push_unique_warning(warnings, WARN_APPROVAL_LEDGER_INVALID);
                     return LoadedApprovals {
                         ledger_corrupt: true,
                         ..LoadedApprovals::default()
                     };
                 }
-            };
-            let mut approvals = LoadedApprovals::default();
-            for record in records {
-                let target = (record.plan_id.clone(), record.plan_revision);
-                if is_safe_repository_path(&record.repository_path) {
-                    approvals
-                        .valid_by_target
-                        .entry(target)
-                        .or_default()
-                        .push(record);
-                } else {
-                    push_unique_warning(warnings, WARN_APPROVAL_ENTRY_INVALID);
-                    approvals.corrupt_targets.insert(target);
-                }
             }
-            return approvals;
         }
         Err(()) => {
             push_unique_warning(warnings, WARN_APPROVAL_LEDGER_INVALID);
             return LoadedApprovals {
                 ledger_corrupt: true,
-                valid_by_target: BTreeMap::new(),
-                corrupt_targets: BTreeSet::new(),
-                corrupt_plan_ids: BTreeSet::new(),
+                ..LoadedApprovals::default()
             };
         }
     };
@@ -565,9 +699,7 @@ fn load_verified_approvals(authority_dir: &Path, warnings: &mut Vec<String>) -> 
             push_unique_warning(warnings, WARN_APPROVAL_LEDGER_INVALID);
             return LoadedApprovals {
                 ledger_corrupt: true,
-                valid_by_target: BTreeMap::new(),
-                corrupt_targets: BTreeSet::new(),
-                corrupt_plan_ids: BTreeSet::new(),
+                ..LoadedApprovals::default()
             };
         }
     };
@@ -578,9 +710,7 @@ fn load_verified_approvals(authority_dir: &Path, warnings: &mut Vec<String>) -> 
         push_unique_warning(warnings, WARN_APPROVAL_LEDGER_INVALID);
         return LoadedApprovals {
             ledger_corrupt: true,
-            valid_by_target: BTreeMap::new(),
-            corrupt_targets: BTreeSet::new(),
-            corrupt_plan_ids: BTreeSet::new(),
+            ..LoadedApprovals::default()
         };
     }
 
@@ -647,6 +777,7 @@ fn load_verified_approvals(authority_dir: &Path, warnings: &mut Vec<String>) -> 
         valid_by_target,
         corrupt_targets,
         corrupt_plan_ids,
+        ..LoadedApprovals::default()
     }
 }
 
@@ -734,36 +865,17 @@ fn approved_task_matches_plan_task(approved: &ApprovedTaskRecord, plan_task: &Pl
 
 fn resolve_plan_approval(
     plan: &PlanRevision,
-    approvals_state: &LoadedApprovals,
+    approvals_state: &mut LoadedApprovals,
     warnings: &mut Vec<String>,
 ) -> ApprovalLookup {
-    if approvals_state.ledger_corrupt {
-        return ApprovalLookup::ConflictingOrInvalid;
+    let approval = approvals_state.for_target(&plan.plan_id, plan.revision, warnings);
+    if let ApprovalLookup::Unique(record) = &approval {
+        if !approval_matches_latest_plan(record, plan) {
+            push_unique_warning(warnings, WARN_APPROVAL_ENTRY_INVALID);
+            return ApprovalLookup::ConflictingOrInvalid;
+        }
     }
-
-    let target = (plan.plan_id.clone(), plan.revision);
-    if approvals_state.corrupt_targets.contains(&target)
-        || approvals_state.corrupt_plan_ids.contains(&plan.plan_id)
-    {
-        return ApprovalLookup::ConflictingOrInvalid;
-    }
-
-    let Some(candidates) = approvals_state.valid_by_target.get(&target) else {
-        return ApprovalLookup::NoneFound;
-    };
-
-    if candidates.len() != 1 {
-        push_unique_warning(warnings, WARN_APPROVAL_ENTRY_INVALID);
-        return ApprovalLookup::ConflictingOrInvalid;
-    }
-
-    let candidate = &candidates[0];
-    if !approval_matches_latest_plan(candidate, plan) {
-        push_unique_warning(warnings, WARN_APPROVAL_ENTRY_INVALID);
-        return ApprovalLookup::ConflictingOrInvalid;
-    }
-
-    ApprovalLookup::Unique(Box::new(candidate.clone()))
+    approval
 }
 
 pub(super) fn sanitize_label_or_fallback(raw: &str, fallback: &str) -> String {
@@ -942,7 +1054,7 @@ fn inspect_approval_session(
 fn project_single_plan_job(
     spec: &SourceSpec,
     plan: &PlanRevision,
-    approvals_state: &LoadedApprovals,
+    approvals_state: &mut LoadedApprovals,
     core_states: &mut Vec<ReadonlyCoreStateSnapshot>,
     seen_runtime_dirs: &mut BTreeSet<PathBuf>,
     worker_id_owners: &mut BTreeMap<String, (String, String, String)>,
@@ -2397,6 +2509,108 @@ mod tests {
         assert_eq!(beta.tasks[1].id, "b_2");
         assert_eq!(beta.tasks[1].status, "not_approved");
         assert_eq!(beta.tasks[1].depends_on, vec!["b_1".to_string()]);
+    }
+
+    #[test]
+    fn indexed_jobs_cap_reads_and_preserve_exact_referenced_heads() {
+        use threadlane_plans::{PlanChange, MAX_PLANS_IN_STORE};
+
+        let fixture = TempFixture::new("indexed-jobs-cap");
+        let spec = fixture.make_source_spec("ctx_indexed");
+        let task = sample_plan_task("task", "Task", WorkflowRole::Coder, vec![]);
+        let revisions = (0..MAX_PLANS_IN_STORE)
+            .map(|idx| {
+                sample_plan_revision(
+                    &format!("plan_{idx:04}"),
+                    "bnd_indexed",
+                    1,
+                    PlanStatus::Draft,
+                    "Small plan",
+                    vec![task.clone()],
+                    idx as i64,
+                )
+            })
+            .collect::<Vec<_>>();
+        write_plans_ledger(&spec.plans_dir, &revisions);
+        let store = PlanStore::open(&spec.plans_dir).unwrap();
+        for idx in MAX_PLANS_IN_STORE..=MAX_PROJECTED_JOBS {
+            store
+                .change_at(
+                    0,
+                    PlanChange::SaveDraft {
+                        plan_id: format!("plan_{idx:04}"),
+                        binding_id: "bnd_indexed".into(),
+                        profile_id: "default_profile".into(),
+                        profile_revision: 1,
+                        summary: "Small plan".into(),
+                        tasks: vec![task.clone()],
+                    },
+                    idx as i64,
+                )
+                .unwrap();
+        }
+        fs::remove_file(spec.plans_dir.join("plans.lock")).unwrap();
+        let projection = project_jobs(&spec);
+        assert_eq!(projection.jobs.len(), MAX_PROJECTED_JOBS);
+        assert!(projection.jobs_has_more);
+        assert!(projection
+            .warnings
+            .iter()
+            .any(|s| s == WARN_PLAN_PROJECTION_PARTIAL));
+        let deferred_id = format!("plan_{MAX_PROJECTED_JOBS:04}");
+        assert!(!projection.jobs.iter().any(|job| job.id == deferred_id));
+        let mut plans = load_latest_plan_revisions(&spec.plans_dir, &mut Vec::new());
+        assert_eq!(
+            plans.latest(&deferred_id).unwrap().unwrap().plan_id,
+            deferred_id
+        );
+        assert!(!spec.plans_dir.join("plans.lock").exists());
+    }
+
+    #[test]
+    fn indexed_job_projection_reports_byte_budget_omission() {
+        use threadlane_plans::{PlanChange, MAX_TASKS_PER_PLAN, MAX_TASK_INSTRUCTION_BYTES};
+
+        let fixture = TempFixture::new("indexed-jobs-byte-budget");
+        let spec = fixture.make_source_spec("ctx_bytes");
+        let store = PlanStore::open(&spec.plans_dir).unwrap();
+        let mut task = sample_plan_task("task", "Task", WorkflowRole::Coder, vec![]);
+        task.instruction = "a".repeat(MAX_TASK_INSTRUCTION_BYTES);
+        let tasks = (0..MAX_TASKS_PER_PLAN)
+            .map(|idx| {
+                let mut task = task.clone();
+                task.id = format!("task-{idx}");
+                task
+            })
+            .collect::<Vec<_>>();
+        for plan_id in ["first", "second"] {
+            store
+                .change(
+                    0,
+                    PlanChange::SaveDraft {
+                        plan_id: plan_id.into(),
+                        binding_id: "bnd_bytes".into(),
+                        profile_id: "default_profile".into(),
+                        profile_revision: 1,
+                        summary: "Large stored instructions".into(),
+                        tasks: tasks.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        let projection = project_jobs(&spec);
+        assert_eq!(projection.jobs.len(), 1);
+        assert_eq!(projection.jobs[0].id, "first");
+        assert!(projection.jobs_has_more);
+        assert!(projection
+            .warnings
+            .iter()
+            .any(|warning| warning == WARN_PLAN_PROJECTION_PARTIAL));
+        let mut loaded = load_latest_plan_revisions(&spec.plans_dir, &mut Vec::new());
+        assert_eq!(
+            loaded.latest("second").unwrap().unwrap().tasks.len(),
+            MAX_TASKS_PER_PLAN
+        );
     }
 
     #[test]

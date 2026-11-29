@@ -324,6 +324,52 @@ mod tests {
     }
 
     #[test]
+    fn indexed_observation_selects_only_heads_and_preserves_explicit_refs() {
+        use crate::store::ObservedPlanRevision;
+
+        let tmp = TempDir::new().unwrap();
+        let store = PlanStore::open(tmp.path().join("plans")).unwrap();
+        let first = indexed_test_save(&store, 0);
+        let mut large_task = first.tasks[0].clone();
+        large_task.instruction = "a".repeat(MAX_TASK_INSTRUCTION_BYTES);
+        let large_tasks = (0..20)
+            .map(|idx| {
+                let mut task = large_task.clone();
+                task.id = format!("task-{idx}");
+                task
+            })
+            .collect::<Vec<_>>();
+        let large = store
+            .change(
+                0,
+                indexed_test_draft("plan-a-large".into(), "binding-large".into(), large_tasks),
+            )
+            .unwrap();
+        let last = indexed_test_save(&store, 999);
+        let mut observer = PlanStore::indexed_observer_at(store.dir(), 2, 1024)
+            .unwrap()
+            .unwrap();
+        let heads = observer.first_heads(1).unwrap();
+        assert_eq!(heads, vec![first]);
+        assert!(observer.omitted());
+        assert!(matches!(
+            observer.exact(&large.plan_id, large.revision).unwrap(),
+            ObservedPlanRevision::Omitted,
+        ));
+        let mut references = PlanStore::indexed_observer_at(store.dir(), 2, 1024)
+            .unwrap()
+            .unwrap();
+        let ObservedPlanRevision::Found(found) =
+            references.exact(&last.plan_id, last.revision).unwrap()
+        else {
+            panic!("exact reference outside the display prefix must remain readable");
+        };
+        assert_eq!(found, last);
+        assert!(!references.omitted());
+        assert_eq!(store.latest_revision(&large.plan_id).unwrap(), Some(large));
+    }
+
+    #[test]
     fn plan_revision_larger_than_legacy_ledger_round_trips_at_public_entrypoint() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("plans");
