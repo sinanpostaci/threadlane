@@ -6080,6 +6080,12 @@ impl PairedMcpServer {
         store
             .store_decision(&intent)
             .map_err(|e| Self::format_planning_gateway_error(binding, TOOL, e))?;
+        store.observe_reported_test(
+            &read.scope,
+            &read.context.execution.execution_ref,
+            params.test_finished_at_ms,
+            received_at,
+        );
         store.observe_timing(
             &read.scope,
             &read.context.execution.execution_ref,
@@ -6559,6 +6565,7 @@ impl PairedMcpServer {
             || ordinary_review::validate_decision(&ReviewCompleteParams {
                 read_id: read_id.to_string(),
                 verdict: "accept".to_string(),
+                test_finished_at_ms: None,
                 reason: intent.reason.clone(),
             })
             .is_err()

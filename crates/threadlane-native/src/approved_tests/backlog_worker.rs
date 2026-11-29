@@ -9137,7 +9137,7 @@ async fn ordinary_review_measures_different_delivery_sizes_without_redispatch() 
             );
         }
         let checked = threadlane_core::observation::current_observation_time_ms();
-        let accepted = json!({"read_id": read_id,"verdict":"accept","reason":"All scoped fixture files and digests match."});
+        let accepted = json!({"read_id": read_id,"verdict":"accept","reason":"All scoped fixture files and digests match.", "test_finished_at_ms":checked});
         for _ in 0..2 {
             let result = f
                 .mcp
@@ -9157,6 +9157,7 @@ async fn ordinary_review_measures_different_delivery_sizes_without_redispatch() 
             .unwrap();
         let ack = timing.ack_verified_at_ms.unwrap();
         let ready = timing.evidence_ready_at_ms.unwrap();
+        assert_eq!(timing.reported_test_finished_at_ms, Some(checked));
         let decision = timing.decision_requested_at_ms.unwrap();
         let done = get_item(&f.mcp, &f.item_id).await.completed_at_ms.unwrap();
         assert!([finished, ack, ready, checked, decision, done]

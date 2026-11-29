@@ -68,6 +68,10 @@ pub struct ReviewCompleteParams {
     pub verdict: String,
     /// Short item-specific Coworker acceptance reason.
     pub reason: String,
+    /// Optional client-observed finish time of an independent test against this read.
+    /// Telemetry only. Omit when no matching test time was observed.
+    #[serde(default)]
+    pub test_finished_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1708,8 +1712,23 @@ mod tests {
             ReviewTiming {
                 ack_verified_at_ms: Some(100),
                 evidence_ready_at_ms: Some(120),
+                reported_test_finished_at_ms: None,
                 decision_requested_at_ms: None,
             }
+        );
+        store.observe_reported_test(&scope, "first", Some(119), 150);
+        store.observe_reported_test(&scope, "first", Some(151), 150);
+        assert!(read_review_timing(&state, &key)
+            .unwrap()
+            .reported_test_finished_at_ms
+            .is_none());
+        store.observe_reported_test(&scope, "first", Some(140), 150);
+        store.observe_reported_test(&scope, "first", Some(141), 150);
+        assert_eq!(
+            read_review_timing(&state, &key)
+                .unwrap()
+                .reported_test_finished_at_ms,
+            Some(140)
         );
         let attempts = [
             ReviewTimingKey {
@@ -1833,6 +1852,7 @@ mod tests {
             read_id: id,
             verdict: "accept".into(),
             reason: "Checked the delivery.".into(),
+            test_finished_at_ms: None,
         };
         assert!(validate_decision(&params).is_ok());
         params.verdict = "reject".into();

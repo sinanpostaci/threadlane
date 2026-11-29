@@ -1482,7 +1482,7 @@ test.describe('Minimal chat stream, archive, scroll, and read-only backlog drawe
         if (cmd !== 'desktop_review_timing') return original(cmd, args);
         const { key } = args as { key: { execution_ref: string } };
         document.documentElement.dataset.timingAttempt = key.execution_ref;
-        return { ack_verified_at_ms: 1_700_000_000_000, evidence_ready_at_ms: 1_700_000_002_500, decision_requested_at_ms: null };
+        return { ack_verified_at_ms: 1_700_000_000_000, evidence_ready_at_ms: 1_700_000_002_500, reported_test_finished_at_ms: 1_700_000_003_200, decision_requested_at_ms: null };
       };
     });
     const checking = await resolveStreamEventRow(page, MINIMAL_CHAT_CHECKING_EVENT_TITLE);
@@ -1492,6 +1492,7 @@ test.describe('Minimal chat stream, archive, scroll, and read-only backlog drawe
     await details.locator('summary').click();
     await expect(page.locator('html')).toHaveAttribute('data-timing-attempt', MINIMAL_CHAT_ALPHA_CHECKING_EXECUTION_REF);
     await expect(details.getByText(/\(\+2[,.]5 s\)/)).toHaveCount(1);
+    await expect(details.locator('dt').filter({ hasText: 'Test finished (Coworker report)' }).locator('+ dd')).toContainText(/3[,.]2 s/);
     await expect(details.locator('dt').filter({ hasText: 'Done recorded' }).locator('+ dd')).toHaveText('Not recorded');
     await expect(details.locator('dt').filter({ hasText: 'Acceptance requested' }).locator('+ dd')).toHaveText('Not recorded');
     await expect(page.locator('details.tl-cw-review-progress[open]')).toHaveCount(1);

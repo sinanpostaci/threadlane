@@ -31,6 +31,18 @@ pub struct ReviewTimingKey {
 }
 
 impl ReviewTimingKey {
+    fn from_scope(scope: &ReviewScope, execution_ref: &str) -> Option<Self> {
+        Some(Self {
+            binding_id: scope.binding_id.clone(),
+            thread_id: scope.thread_id.clone(),
+            project_root: scope.origin.project_root.to_str()?.to_owned(),
+            item_id: scope.item_id.clone(),
+            execution_ref: execution_ref.to_owned(),
+            approval_id: scope.approval_id.clone(),
+            task_id: scope.task_id.clone(),
+        })
+    }
+
     fn filename(&self, stage: Stage) -> Option<String> {
         let bytes = serde_json::to_vec(self).ok()?;
         if bytes.len() > 8192 {
@@ -44,6 +56,7 @@ impl ReviewTimingKey {
 pub(crate) enum Stage {
     AckVerified,
     EvidenceReady,
+    ReportedTest,
     DecisionRequested,
 }
 
@@ -52,6 +65,7 @@ impl Stage {
         match self {
             Self::AckVerified => "ack",
             Self::EvidenceReady => "evidence",
+            Self::ReportedTest => "test",
             Self::DecisionRequested => "decision",
         }
     }
@@ -64,11 +78,38 @@ pub struct ReviewTiming {
     pub ack_verified_at_ms: Option<i64>,
     /// First ready receipt after native physical verification.
     pub evidence_ready_at_ms: Option<i64>,
+    /// Optional client report for a test on this exact delivery read.
+    pub reported_test_finished_at_ms: Option<i64>,
     /// Server arrival of the first validated semantic acceptance request.
     pub decision_requested_at_ms: Option<i64>,
 }
 
 impl ReviewStore {
+    pub(crate) fn observe_reported_test(
+        &self,
+        scope: &ReviewScope,
+        execution_ref: &str,
+        reported: Option<i64>,
+        received: i64,
+    ) {
+        let Some(at_ms) = reported.filter(|t| *t > 0 && *t <= received) else {
+            return;
+        };
+        let Some(key) = ReviewTimingKey::from_scope(scope, execution_ref) else {
+            return;
+        };
+        let Some(name) = key.filename(Stage::EvidenceReady) else {
+            return;
+        };
+        let Ok(Some(bytes)) = read_private_file_bounded(&self.dir.join(name), 32, "review timing")
+        else {
+            return;
+        };
+        if serde_json::from_slice::<i64>(&bytes).is_ok_and(|ready| ready > 0 && at_ms >= ready) {
+            self.observe_timing(scope, execution_ref, Stage::ReportedTest, at_ms);
+        }
+    }
+
     /// The caller holds the original scope or read-specific decision lock. A
     /// telemetry write failure must not invalidate an already committed effect.
     pub(crate) fn observe_timing(
@@ -78,17 +119,8 @@ impl ReviewStore {
         stage: Stage,
         at_ms: i64,
     ) {
-        let Some(project) = scope.origin.project_root.to_str() else {
+        let Some(key) = ReviewTimingKey::from_scope(scope, execution_ref) else {
             return;
-        };
-        let key = ReviewTimingKey {
-            binding_id: scope.binding_id.clone(),
-            thread_id: scope.thread_id.clone(),
-            project_root: project.to_owned(),
-            item_id: scope.item_id.clone(),
-            execution_ref: execution_ref.to_owned(),
-            approval_id: scope.approval_id.clone(),
-            task_id: scope.task_id.clone(),
         };
         let Some(name) = key.filename(stage) else {
             return;
@@ -125,6 +157,7 @@ pub fn read_review_timing(state_dir: &Path, key: &ReviewTimingKey) -> Option<Rev
     let timing = ReviewTiming {
         ack_verified_at_ms: read(Stage::AckVerified),
         evidence_ready_at_ms: read(Stage::EvidenceReady),
+        reported_test_finished_at_ms: read(Stage::ReportedTest),
         decision_requested_at_ms: read(Stage::DecisionRequested),
     };
     (timing != ReviewTiming::default()).then_some(timing)

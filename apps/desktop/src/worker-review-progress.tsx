@@ -6,6 +6,7 @@ import type { ChatWorkExecutionSummaryView } from './message-scroll.ts';
 type Milestones = {
   ack_verified_at_ms: number | null;
   evidence_ready_at_ms: number | null;
+  reported_test_finished_at_ms?: number | null;
   decision_requested_at_ms: number | null;
 };
 
@@ -52,7 +53,8 @@ export function WorkerReviewProgress({ chat, execution, scope, snapshotAt }: {
         <dt>Worker finished</dt><dd>{clockTime(execution.finishedAtMs)}</dd>
         <dt>Terminal ACK verified</dt><dd>{clockTime(timing?.ack_verified_at_ms, execution.finishedAtMs)}</dd>
         <dt>Delivery evidence ready</dt><dd>{clockTime(timing?.evidence_ready_at_ms, timing?.ack_verified_at_ms)}</dd>
-        <dt>Acceptance requested</dt><dd>{clockTime(timing?.decision_requested_at_ms, timing?.evidence_ready_at_ms)}</dd>
+        <dt>Test finished (Coworker report)</dt><dd>{clockTime(timing?.reported_test_finished_at_ms, timing?.ack_verified_at_ms)}</dd>
+        <dt>Acceptance requested</dt><dd>{clockTime(timing?.decision_requested_at_ms, timing?.reported_test_finished_at_ms)}</dd>
         <dt>Done recorded</dt><dd>{clockTime(execution.completedAtMs, timing?.decision_requested_at_ms)}</dd>
       </dl>}
     </details>
