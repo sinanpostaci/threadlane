@@ -313,8 +313,37 @@ fn check_inactive_manifest(manifest: &WorktreeManifest) -> Result<(), WorkerErro
     Ok(())
 }
 
+struct CleanupLockGuard {
+    file: File,
+}
+
+impl CleanupLockGuard {
+    fn try_acquire(file: File) -> std::io::Result<Self> {
+        file.try_lock_exclusive()?;
+        Ok(Self { file })
+    }
+
+    #[cfg(unix)]
+    fn verify_identity(&self, path: &Path, label: &str) -> Result<(), WorkerError> {
+        verify_locked_private_file_unchanged(
+            &self.file,
+            path,
+            &self.file.metadata()?,
+            label,
+            current_euid(),
+        )
+    }
+}
+
+impl Drop for CleanupLockGuard {
+    fn drop(&mut self) {
+        // A fork can retain the open file description even after this File closes.
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
 /// Acquires an existing managed host's gates before checking the worktree job lock.
-fn stopped_host_gates(area: &Path, id: &str) -> Result<Vec<File>, WorkerError> {
+fn stopped_host_gates(area: &Path, id: &str) -> Result<Vec<CleanupLockGuard>, WorkerError> {
     let Some(parent) = area.parent().filter(|_| area.ends_with("work-area")) else {
         return Ok(Vec::new());
     };
@@ -335,15 +364,9 @@ fn stopped_host_gates(area: &Path, id: &str) -> Result<Vec<File>, WorkerError> {
     for path in [host_lock, runtime.join("supervisor.lock")] {
         let gate =
             open_existing_private_lock_file(&path, "managed session gate")?.ok_or_else(inactive)?;
-        gate.try_lock_exclusive().map_err(|_| inactive())?;
+        let gate = CleanupLockGuard::try_acquire(gate).map_err(|_| inactive())?;
         #[cfg(unix)]
-        verify_locked_private_file_unchanged(
-            &gate,
-            &path,
-            &gate.metadata()?,
-            "managed session gate",
-            current_euid(),
-        )?;
+        gate.verify_identity(&path, "managed session gate")?;
         gates.push(gate);
     }
     let host: serde_json::Value = read_private_json(&manifest, JOURNAL_LIMIT, "host manifest")?;
@@ -436,7 +459,7 @@ fn cleanup_worktree_inner(
     let _host_gates = stopped_host_gates(&area, id)?;
     let lock_path = dir.join(format!("{id}.lock"));
     let lock = open_private_lock_file(&lock_path, "worktree job lock")?;
-    lock.try_lock_exclusive().map_err(|_| {
+    let lock = CleanupLockGuard::try_acquire(lock).map_err(|_| {
         refusal(
             id,
             CleanupRefusalReason::ActiveJob,
@@ -445,13 +468,7 @@ fn cleanup_worktree_inner(
     })?;
 
     #[cfg(unix)]
-    verify_locked_private_file_unchanged(
-        &lock,
-        &lock_path,
-        &lock.metadata()?,
-        "worktree job lock",
-        current_euid(),
-    )?;
+    lock.verify_identity(&lock_path, "worktree job lock")?;
     let fresh_intent = !path_exists(&journal_path)?;
     let original = if path_exists(&manifest_path)? {
         Some(load_and_verify_manifest(&area, id)?)
@@ -965,6 +982,31 @@ mod tests {
             run_git(&self.repository, &["switch", "main"]).unwrap();
             head
         }
+    }
+
+    #[test]
+    fn cleanup_lock_releases_on_verification_refusal_with_a_retained_descriptor() {
+        let lock_file = tempfile::NamedTempFile::new().unwrap();
+        let other_file = tempfile::NamedTempFile::new().unwrap();
+        let owner = lock_file.reopen().unwrap();
+        let retained = owner.try_clone().unwrap();
+        let contender = lock_file.reopen().unwrap();
+
+        let verify = || {
+            let guard = CleanupLockGuard::try_acquire(owner).expect("acquire cleanup lock");
+            assert!(matches!(
+                CleanupLockGuard::try_acquire(contender.try_clone().unwrap()),
+                Err(error) if error.kind() == ErrorKind::WouldBlock
+            ));
+            guard.verify_identity(other_file.path(), "test lock")
+        };
+        assert!(matches!(verify(), Err(WorkerError::SecurityViolation(_))));
+
+        let _retry = CleanupLockGuard::try_acquire(contender).expect("reacquire after refusal");
+        assert!(matches!(
+            retained.try_lock_exclusive(),
+            Err(error) if error.kind() == ErrorKind::WouldBlock
+        ));
     }
 
     #[test]
