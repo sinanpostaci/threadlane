@@ -12,7 +12,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use threadlane::external_clients::{OpenCodeAdapter, OpenCodeScope, VerifiedOpenCodeScope};
 use threadlane_authority::{
     ApprovalRecord, AuthorityStore, OperatorApprovalIntentV2, OperatorApprovalPreview,
@@ -602,8 +602,14 @@ fn output<T: Serialize>(
     scope: &VerifiedOpenCodeScope,
     value: T,
 ) -> Result<CallToolResult, ErrorData> {
-    let value = serde_json::to_value(value)
+    let mut value = serde_json::to_value(value)
         .map_err(|_| ErrorData::internal_error("could not encode result", None))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("thread_uuid");
+        if let Some(delivery) = object.get_mut("delivery").and_then(Value::as_object_mut) {
+            delivery.remove("thread_uuid");
+        }
+    }
     Ok(CallToolResult::structured(json!({
         "scope": scope.key(), "binding_id": scope.binding_id(), "untrusted_data": true, "data": value
     })))

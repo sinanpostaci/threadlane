@@ -6,9 +6,9 @@
 //! checkout, including ordinary uncommitted, untracked, and deleted changes. It never commits,
 //! accepts, merges, cleans up, writes session state, or invokes a provider.
 //!
-//! This module does **not** read the authority ledger, sealed run receipt, runtime worker store,
-//! or frozen registry profile. The caller must already have resolved and verified the approval,
-//! session binding, sealed receipt, and frozen worker profile before calling it. It also does not
+//! The caller must already have resolved and verified the approval, session binding, sealed
+//! receipt, and frozen worker profile before calling this module. External Codex CLI delivery
+//! also verifies the private task report for the exact approved launch. Inspection does not
 //! prove semantic acceptance, expected delivery category, test results, or that a prose summary
 //! was satisfied; those remain explicit upstream Coworker attestation and backlog decisions.
 //! A successful record or worker exit code is evidence input, not a `Done` decision.
@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use threadlane::{WorkerAcceptanceState, WorkerOutcomeSummary, WorkerSnapshot, WorkerStatus};
 use threadlane_authority::{ApprovalRecord, ApprovedTaskRecord};
+use threadlane_core::client_conversations::external_execution_owner;
 use threadlane_workers::{
     ensure_worktree_job_inactive_readonly, evaluate_diff_gate, is_commit_ancestor,
     is_control_config_path, load_and_verify_manifest, resolve_exact_commit_sha, run_sanitized_git,
@@ -39,11 +40,12 @@ use threadlane_workers::{
 
 use crate::client::compact_worktree_tag;
 use crate::error::HostError;
+use crate::lifecycle::load_verified_codex_task_report;
 use crate::storage::{
     ensure_no_symlink_components, validate_approval_id, validate_canonical_thread_uuid,
     validate_hex_digest, validate_identifier, verify_existing_private_dir,
 };
-use crate::types::{TaskExecutionStatus, TaskStateSnapshot};
+use crate::types::{TaskExecutionStatus, TaskStateSnapshot, WORK_AREA_SUBDIR};
 
 /// Maximum changed paths accepted by physical delivery inspection.
 pub const MAX_DELIVERY_CHANGED_PATHS: usize = DEFAULT_MAX_DIFF_CHANGED_PATHS;
@@ -446,21 +448,26 @@ fn verify_delivery_context<'a>(
             "worker snapshot does not match the frozen task profile, model, effort, or instruction",
         ));
     }
-    if worker.observed_model.as_deref() != Some(task.base_model.as_str()) {
-        return Err(invalid_delivery(
-            "worker snapshot is missing matching observed model evidence",
-        ));
-    }
-    if let Some(expected_effort) = task.effort.as_deref() {
-        if worker.observed_effort.as_deref() != Some(expected_effort) {
+    let external_codex = task.provider == Some(WorkerProvider::CodexCli)
+        && external_execution_owner(&record.binding_id)
+            .is_ok_and(|owner| owner == record.thread_uuid);
+    if !external_codex {
+        if worker.observed_model.as_deref() != Some(task.base_model.as_str()) {
             return Err(invalid_delivery(
-                "worker snapshot is missing matching observed effort evidence",
+                "worker snapshot is missing matching observed model evidence",
             ));
         }
-    } else if task.is_antigravity_no_effort_worker() && worker.observed_effort.is_some() {
-        return Err(invalid_delivery(
-            "worker reported an effort for the frozen no-effort AGY task",
-        ));
+        if let Some(expected_effort) = task.effort.as_deref() {
+            if worker.observed_effort.as_deref() != Some(expected_effort) {
+                return Err(invalid_delivery(
+                    "worker snapshot is missing matching observed effort evidence",
+                ));
+            }
+        } else if task.is_antigravity_no_effort_worker() && worker.observed_effort.is_some() {
+            return Err(invalid_delivery(
+                "worker reported an effort for the frozen no-effort AGY task",
+            ));
+        }
     }
 
     let outcome = worker
@@ -517,6 +524,16 @@ fn verify_delivery_context<'a>(
     }
     let canonical_work_area = verify_existing_private_dir(work_area_root)?;
     let canonical_repo = validate_canonical_repository(&record.repository_path)?;
+    if external_codex {
+        let session_dir = canonical_work_area
+            .parent()
+            .filter(|_| canonical_work_area.ends_with(WORK_AREA_SUBDIR))
+            .filter(|parent| parent.ends_with(&record.approval_id))
+            .ok_or_else(|| invalid_delivery("Codex worker is outside the approved session"))?;
+        load_verified_codex_task_report(record, session_dir, task, worker).map_err(|_| {
+            invalid_delivery("Codex worker is missing verified pinned launch evidence")
+        })?;
+    }
 
     let worktree_id = worker
         .worktree
@@ -1390,7 +1407,9 @@ mod tests {
                 resolve_exact_commit_sha(&repo, "HEAD", DEFAULT_GIT_COMMAND_TIMEOUT_MS)
                     .expect("resolve base commit");
 
-            let work_area_root = root.join("work-area");
+            let task = build_task();
+            let record = build_record(&repo, &base_commit, task.clone());
+            let work_area_root = root.join(&record.approval_id).join(WORK_AREA_SUBDIR);
             let manager = WorktreeManager::new(&repo, &work_area_root, &base_commit)
                 .expect("create worktree manager");
             let run_tag = compact_worktree_tag(RUN_ID, "r");
@@ -1403,8 +1422,6 @@ mod tests {
                 .create_task_worktree(&run_tag, &task_tag, &allowed)
                 .expect("create task worktree");
 
-            let task = build_task();
-            let record = build_record(&repo, &base_commit, task.clone());
             let worker = build_worker(&task, &run_manifest, &task_manifest, &base_commit, 0);
             let snapshot = build_snapshot(&record, &task, worker);
 
@@ -2260,6 +2277,144 @@ mod tests {
                     Some("gemini-pro-orchestrator-argon".into());
             });
         }
+    }
+
+    #[tokio::test]
+    async fn external_codex_delivery_requires_exact_private_launch_evidence() {
+        use threadlane_workers::{run_worker, TaskExecutionReport, WorkerSpec};
+
+        use crate::storage::build_validated_task_profile;
+        use crate::types::RUNTIME_STATE_SUBDIR;
+
+        let mut fixture = DeliveryFixture::new();
+        let executable = fixture._tmp.path().join("fake-codex");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"thread-delivery"}' '{"type":"turn.started"}' '{"type":"turn.completed","usage":{"input_tokens":4,"output_tokens":2}}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let executable = fs::canonicalize(executable).unwrap();
+        let record = &mut fixture.record;
+        record.binding_id = "bnd_550e8400e29b41d4a716446655440001".into();
+        record.thread_uuid = external_execution_owner(&record.binding_id).unwrap();
+        let task = &mut record.tasks[0];
+        task.adapter = ToolAdapter::CodexCli;
+        task.provider = Some(WorkerProvider::CodexCli);
+        task.canonical_executable = Some(executable.clone());
+        task.model_arg = "gpt-6-luna".into();
+        task.base_model = task.model_arg.clone();
+        task.cli_model_arg = Some(task.model_arg.clone());
+        task.effort = Some("high".into());
+        task.standalone = Some(false);
+        let snapshot = &mut fixture.snapshot;
+        snapshot.binding_id = record.binding_id.clone();
+        snapshot.thread_uuid = record.thread_uuid.clone();
+        snapshot.adapter = task.adapter;
+        snapshot.provider = task.provider;
+        let worker = snapshot.worker.as_mut().unwrap();
+        worker.provider = "codex_cli".into();
+        worker.requested_model = task.base_model.clone();
+        worker.requested_effort = task.effort.clone().unwrap();
+        worker.observed_model = None;
+        worker.observed_effort = None;
+        let artifact_id = format!("art_{}", worker.worker_id);
+        worker.outcome.as_mut().unwrap().report_artifact_id = Some(artifact_id.clone());
+        let spec = WorkerSpec {
+            provider: WorkerProvider::CodexCli,
+            executable,
+            model: task.model_arg.clone(),
+            effort: task.effort.clone(),
+            allowed_models: [task.model_arg.clone()].into(),
+            session_id: None,
+            standalone: false,
+            repository_path: record.repository_path.clone(),
+            base_commit: record.base_commit.clone(),
+            work_area_root: fixture.work_area_root.clone(),
+            allowed_write_paths: task.allowed_write_paths.iter().cloned().collect(),
+            prompt: task.instruction.clone(),
+            file_permissions: WorkerFilePermissions::TaskFiles,
+            budgets: record.budgets.clone(),
+        };
+        worker.profile_digest = build_validated_task_profile(
+            record,
+            &worker.binding_id,
+            &fixture.work_area_root,
+            &record.tasks[0],
+        )
+        .unwrap()
+        .profile_digest;
+        fixture.apply_patch();
+        fixture.refresh_terminal_snapshot();
+        let report = TaskExecutionReport {
+            manifest: load_and_verify_manifest(&fixture.work_area_root, &fixture.worktree_id)
+                .unwrap(),
+            worker_report: run_worker(&spec, &fixture.checkout).await.unwrap(),
+            diff_gate: evaluate_diff_gate(&fixture.work_area_root, &fixture.worktree_id).unwrap(),
+            overall_acceptance_state: WorkAcceptanceState::DiffGatePassedPendingReview,
+        };
+        assert!(report
+            .worker_report
+            .has_complete_natural_completion_evidence());
+        assert_eq!(report.worker_report.effective_observed_model(), None);
+        assert_eq!(report.worker_report.effective_observed_effort(), None);
+        let report_dir = fixture
+            .work_area_root
+            .parent()
+            .unwrap()
+            .join(RUNTIME_STATE_SUBDIR)
+            .join("worker_reports");
+        let install_report = |source| {
+            write_private_json_atomic(
+                &report_dir,
+                &format!("{artifact_id}.json"),
+                source,
+                "external Codex launch fixture",
+            )
+            .unwrap();
+        };
+        assert!(fixture.inspect().is_err(), "missing private report");
+        install_report(&report);
+        let delivery = fixture
+            .inspect()
+            .expect("exact launch evidence and delivery");
+        fixture.recheck(&delivery).unwrap();
+        assert_rejected_with_snapshot(&fixture, |snapshot| {
+            snapshot.task_id = "other-task".into();
+        });
+        let mut mismatched = report.clone();
+        mismatched.manifest.worktree_id = "other-worktree".into();
+        install_report(&mismatched);
+        assert!(fixture.inspect().is_err(), "report names another worktree");
+        let mut mismatched = report.clone();
+        let pinned_model = mismatched
+            .worker_report
+            .constructed_argv
+            .iter_mut()
+            .find(|arg| arg.as_str() == spec.model)
+            .unwrap();
+        *pinned_model = "other-model".into();
+        install_report(&mismatched);
+        assert!(
+            fixture.inspect().is_err(),
+            "report launch pins another model"
+        );
+        let mut incomplete = report.clone();
+        incomplete.worker_report.exit_code = None;
+        install_report(&incomplete);
+        assert!(fixture.inspect().is_err(), "report has no known exit");
+        install_report(&report);
+        let mut native = fixture.record.clone();
+        let mut snapshot = fixture.snapshot.clone();
+        native.thread_uuid = "550e8400-e29b-41d4-a716-446655440000".into();
+        snapshot.thread_uuid = native.thread_uuid.clone();
+        assert!(
+            inspect_delivery_for_verified_task(&native, &snapshot, &fixture.work_area_root)
+                .is_err(),
+            "the native delivery route still requires runtime telemetry"
+        );
     }
 
     #[test]
