@@ -833,6 +833,7 @@ enum TryPrepareFreshLaunch {
 #[derive(Debug)]
 pub(crate) struct ApprovedHostLauncher {
     policy: ApprovedHostLauncherPolicy,
+    external_client: bool,
     approval_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     children: Mutex<(u64, Vec<TrackedChild>)>,
 }
@@ -841,9 +842,17 @@ impl ApprovedHostLauncher {
     pub(crate) fn new(policy: ApprovedHostLauncherPolicy) -> Self {
         Self {
             policy,
+            external_client: false,
             approval_locks: Mutex::new(BTreeMap::new()),
             children: Mutex::new((0, Vec::new())),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_external_client(policy: ApprovedHostLauncherPolicy) -> Self {
+        let mut launcher = Self::new(policy);
+        launcher.external_client = true;
+        launcher
     }
 
     pub(crate) fn policy(&self) -> &ApprovedHostLauncherPolicy {
@@ -1008,6 +1017,11 @@ impl ApprovedHostLauncher {
         }
 
         let mut command = Command::new(&permit.executable);
+        if self.external_client {
+            // The Coworker's local pairing password belongs to the client connection,
+            // never to an approved Worker host or its provider child.
+            command.env_remove("OPENCODE_PASSWORD");
+        }
         command
             .args(&permit.args)
             .stdin(Stdio::null())
@@ -1322,6 +1336,7 @@ fn validate_task_and_scope_before_launch(
     trusted_thread_uuid: &str,
     approval_id: &str,
     task_id: &str,
+    external_client: bool,
 ) -> Result<(ApprovalRecord, PathBuf), HostError> {
     validate_approval_id(approval_id)?;
     validate_identifier("task_id", task_id)?;
@@ -1365,10 +1380,13 @@ fn validate_task_and_scope_before_launch(
             task_id: task_id.to_string(),
         })?;
 
+    let external_codex_worker = external_client
+        && threadlane_core::client_conversations::is_external_execution_owner(trusted_thread_uuid);
     if task.provider.is_none()
-        || task.adapter == ToolAdapter::CodexCli
         || task.profile_id.is_none()
         || task.command_key.is_none()
+        || (task.adapter == ToolAdapter::CodexCli
+            && !(external_codex_worker && task.is_frozen_headless_worker()))
     {
         return Err(HostError::NativeRouteRequired {
             approval_id: record.approval_id.clone(),
@@ -2228,9 +2246,18 @@ where
         let t_id = trusted_thread_uuid.clone();
         let a_id = params.approval_id.clone();
         let task_id = params.task_id.clone();
+        let external_client = launcher.external_client;
         run_within_startup_deadline(startup_deadline, &params.approval_id, None, async move {
             tokio::task::spawn_blocking(move || {
-                validate_task_and_scope_before_launch(&auth, &sess, &b_id, &t_id, &a_id, &task_id)
+                validate_task_and_scope_before_launch(
+                    &auth,
+                    &sess,
+                    &b_id,
+                    &t_id,
+                    &a_id,
+                    &task_id,
+                    external_client,
+                )
             })
             .await
             .map_err(|err| HostError::Io {

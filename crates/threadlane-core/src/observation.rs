@@ -3494,6 +3494,10 @@ pub fn read_core_state_readonly(
             let thread_uuid: String = row
                 .get(1)
                 .map_err(|err| sqlite_readonly_error("read bindings.thread_uuid failed", err))?;
+            // An approved external host uses a private receipt owner, never a Codex chat target.
+            if crate::client_conversations::is_external_thread_ref(&thread_uuid) {
+                continue;
+            }
             let label: String = row
                 .get(2)
                 .map_err(|err| sqlite_readonly_error("read bindings.label failed", err))?;
@@ -3822,6 +3826,9 @@ pub fn read_core_state_readonly(
             let thread_uuid: String = row
                 .get(1)
                 .map_err(|err| sqlite_readonly_error("read wakeups.thread_uuid failed", err))?;
+            if crate::client_conversations::is_external_thread_ref(&thread_uuid) {
+                continue;
+            }
             let status: String = row
                 .get(2)
                 .map_err(|err| sqlite_readonly_error("read wakeups.status failed", err))?;

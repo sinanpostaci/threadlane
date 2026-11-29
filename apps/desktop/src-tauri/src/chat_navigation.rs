@@ -225,7 +225,7 @@ pub(crate) fn validate_canonical_codex_thread_uuid(raw: &str) -> Result<String, 
         )
     })?;
 
-    if parsed.is_nil() {
+    if parsed.is_nil() || threadlane_core::client_conversations::is_external_execution_owner(raw) {
         return Err(AppError::new(
             "invalid_thread_uuid",
             "Thread UUID must be a canonical lowercase hyphenated non-nil UUID.",
@@ -1363,6 +1363,16 @@ mod tests {
         ws.chats = chats;
         ws.job_histories = job_histories;
         ws
+    }
+
+    #[test]
+    fn external_worker_owner_cannot_become_a_codex_uri() {
+        let owner = threadlane_core::client_conversations::external_execution_owner(
+            "bnd_11111111222243338444555555555555",
+        )
+        .expect("generated binding identifier");
+        assert!(build_codex_thread_uri(&owner).is_err());
+        assert!(build_codex_thread_uri(VALID_UUID_1).is_ok());
     }
 
     #[test]

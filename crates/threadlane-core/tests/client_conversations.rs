@@ -1,5 +1,6 @@
 use threadlane_core::client_conversations::{
-    AntigravityHookEvent, AntigravityObservation, OpenCodeConversationKey,
+    external_execution_owner, is_external_execution_owner, AntigravityHookEvent,
+    AntigravityObservation, OpenCodeConversationKey,
 };
 use threadlane_core::{BacklogItemKind, Command, Core, NewBacklogItem, WakeupStatus};
 
@@ -225,4 +226,32 @@ fn important_external_activity_cannot_queue_a_codex_wakeup() {
         WakeupStatus::Idle
     );
     assert_eq!(core.claim_wakeup_for_binding(&binding, 1600).unwrap(), None);
+}
+
+#[test]
+fn external_receipt_owner_is_redacted_from_native_observer_bindings_and_wakeups() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.db");
+    let mut core = Core::open(&database).unwrap();
+    let external = core
+        .enroll_opencode_conversation(&key('a', "ses_A"))
+        .unwrap();
+    let owner = core.worker_receipt_owner(&external).unwrap();
+    assert_eq!(owner, external_execution_owner(&external).unwrap());
+    assert!(is_external_execution_owner(&owner));
+    assert!(!is_external_execution_owner(CODEX));
+    let native = core.create_binding(CODEX, "Codex").unwrap();
+    assert_eq!(
+        core.worker_receipt_owner(&native.binding_id).unwrap(),
+        CODEX
+    );
+    // The approved host SQLite binding uses the private owner in the historical UUID column.
+    core.create_binding(&owner, "External Worker host").unwrap();
+    drop(core);
+
+    let observation = threadlane_core::observation::read_core_state_readonly(&database).unwrap();
+    assert_eq!(observation.bindings.len(), 1);
+    assert_eq!(observation.bindings[0].thread_uuid, CODEX);
+    assert_eq!(observation.wakeups.len(), 1);
+    assert_eq!(observation.wakeups[0].thread_uuid, CODEX);
 }

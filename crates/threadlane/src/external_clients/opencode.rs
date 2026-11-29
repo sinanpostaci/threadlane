@@ -14,7 +14,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use threadlane_core::client_conversations::{valid_opencode_session, OpenCodeConversationKey};
+use threadlane_core::client_conversations::{
+    external_execution_owner, valid_opencode_session, OpenCodeConversationKey,
+};
 
 use super::linux::Process;
 use super::{canonical_absolute, canonical_project, linux, OpenCodeBindingRequest, OpenCodeScope};
@@ -38,9 +40,7 @@ pub(super) async fn enroll(
 }
 
 pub(super) async fn serve_stdio(scope: OpenCodeScope) -> Result<(), Error> {
-    let parent = linux::process(std::process::id())?.parent;
-    let adapter = OpenCodeAdapter::try_new(scope, parent)?;
-    adapter.source.prove()?;
+    let adapter = OpenCodeAdapter::from_mcp_parent(scope)?;
     let server = OpenCodeMcp {
         adapter,
         tool_router: OpenCodeMcp::tool_router(),
@@ -55,11 +55,39 @@ pub(super) async fn serve_stdio(scope: OpenCodeScope) -> Result<(), Error> {
     Ok(())
 }
 
-struct OpenCodeAdapter {
+/// Adapter that independently verifies the scoped identity of a local OpenCode tool call.
+#[derive(Clone)]
+pub struct OpenCodeAdapter {
     control: SupervisorClient,
     source: OpenCodeSource,
 }
 
+/// Observed OpenCode scope resolved from a verified request and durable enrollment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifiedOpenCodeScope {
+    key: OpenCodeConversationKey,
+    binding_id: String,
+    authority_owner: String,
+}
+
+impl VerifiedOpenCodeScope {
+    /// Exact external server, session and canonical project scope.
+    pub fn key(&self) -> &OpenCodeConversationKey {
+        &self.key
+    }
+
+    /// Durable internal backlog binding.
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    /// UUID used internally by the existing approval and host receipt envelopes.
+    pub fn authority_owner(&self) -> &str {
+        &self.authority_owner
+    }
+}
+
+#[derive(Clone)]
 struct OpenCodeSource {
     expected: Process,
     address: SocketAddrV4,
@@ -110,6 +138,49 @@ enum OpenCodeActivity {
 }
 
 impl OpenCodeAdapter {
+    /// Starts verification from the direct stdio parent. This is the MCP entry path.
+    pub fn from_mcp_parent(scope: OpenCodeScope) -> Result<Self, Error> {
+        let parent = linux::process(std::process::id())?.parent;
+        Self::from_local_operator(scope, parent)
+    }
+
+    /// Selects the exact trusted-local process for operator enrollment and approval.
+    pub fn from_local_operator(scope: OpenCodeScope, pid: u32) -> Result<Self, Error> {
+        let adapter = Self::try_new(scope, pid)?;
+        adapter.recheck_local_process()?;
+        Ok(adapter)
+    }
+
+    /// Rechecks the kernel process, listener and database after an earlier verified read.
+    pub fn recheck_local_process(&self) -> Result<(), Error> {
+        self.source.prove()
+    }
+
+    /// Resolves the exact session identified by the direct parent on this call.
+    pub async fn resolve_mcp_call(
+        &self,
+        metadata: &rmcp::model::RequestMetaObject,
+    ) -> Result<VerifiedOpenCodeScope, ErrorData> {
+        self.resolve_enrolled_session(session_metadata(metadata)?)
+            .await
+            .map_err(mcp_error)
+    }
+
+    /// Resolves one explicitly selected exact session for the local operator.
+    pub async fn resolve_enrolled_session(
+        &self,
+        session: &str,
+    ) -> Result<VerifiedOpenCodeScope, Error> {
+        let (key, binding_id, _) = self.binding(session, false).await?;
+        let authority_owner =
+            external_execution_owner(&binding_id).map_err(|_| linux::unverified())?;
+        Ok(VerifiedOpenCodeScope {
+            key,
+            binding_id,
+            authority_owner,
+        })
+    }
+
     fn try_new(scope: OpenCodeScope, pid: u32) -> Result<Self, Error> {
         let project = canonical_project(&scope.project)?;
         let executable = canonical_absolute(&scope.server_executable)?;

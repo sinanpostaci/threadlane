@@ -45,6 +45,9 @@ pub mod conversation_change;
 pub mod coworker_admission;
 /// Independent code controller process lifecycle (`run-owner`, `ensure`, `status`, `reconcile`, `cancel`) and authenticated local RPC.
 pub mod coworker_driver;
+#[cfg(target_os = "linux")]
+/// Explicit local OpenCode Worker prototype.
+pub mod opencode_worker;
 /// Paired ordinary Worker review capabilities and bounded decision inputs.
 pub mod ordinary_review;
 pub use coworker_admission::{

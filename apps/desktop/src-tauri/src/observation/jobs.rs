@@ -171,10 +171,19 @@ pub(crate) fn project_jobs(spec: &SourceSpec) -> JobProjection {
     let mut conflicted_worker_ids: BTreeSet<String> = BTreeSet::new();
 
     for latest_plan in latest_plans.revisions.values() {
+        let approval_lookup =
+            resolve_plan_approval(latest_plan, &mut approvals_state, &mut projection.warnings);
+        if matches!(
+            &approval_lookup,
+            ApprovalLookup::Unique(record)
+                if threadlane_core::client_conversations::is_external_execution_owner(&record.thread_uuid)
+        ) {
+            continue;
+        }
         let (job, job_links) = project_single_plan_job(
             spec,
             latest_plan,
-            &mut approvals_state,
+            approval_lookup,
             &mut projection.core_states,
             &mut seen_runtime_dirs,
             &mut worker_id_owners,
@@ -1054,7 +1063,7 @@ fn inspect_approval_session(
 fn project_single_plan_job(
     spec: &SourceSpec,
     plan: &PlanRevision,
-    approvals_state: &mut LoadedApprovals,
+    approval_lookup: ApprovalLookup,
     core_states: &mut Vec<ReadonlyCoreStateSnapshot>,
     seen_runtime_dirs: &mut BTreeSet<PathBuf>,
     worker_id_owners: &mut BTreeMap<String, (String, String, String)>,
@@ -1064,8 +1073,6 @@ fn project_single_plan_job(
     let title = sanitize_label_or_fallback(&plan.summary, &plan.plan_id);
     let summary_text = sanitize_observation_summary(&plan.summary);
     let summary = (!summary_text.is_empty()).then_some(summary_text);
-
-    let approval_lookup = resolve_plan_approval(plan, approvals_state, warnings);
 
     match approval_lookup {
         ApprovalLookup::NoneFound => {

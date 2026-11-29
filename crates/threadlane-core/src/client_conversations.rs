@@ -128,6 +128,29 @@ impl Core {
         Ok(binding_id)
     }
 
+    /// Resolves the existing canonical identity used by the trusted Worker receipt protocol.
+    ///
+    /// OpenCode has a separate internal UUID; the binding's native thread column retains its
+    /// sentinel. This lookup grants no authority to the caller.
+    pub fn worker_receipt_owner(&self, binding_id: &str) -> Result<String, CoreError> {
+        let binding = self.get_binding(binding_id)?;
+        if binding.thread_uuid == format!("{EXTERNAL_THREAD_PREFIX}{binding_id}") {
+            let mapped: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM client_conversation_bindings_v1 WHERE binding_id = ?1)",
+                [binding_id],
+                |row| row.get(0),
+            )?;
+            if !mapped {
+                return Err(invalid(
+                    "binding_id",
+                    "external binding has no client mapping",
+                ));
+            }
+            return external_execution_owner(binding_id);
+        }
+        Ok(binding.thread_uuid)
+    }
+
     /// Retrieves a bounded page of recent passive observations for the selected project.
     pub fn antigravity_observations(
         &self,
@@ -262,6 +285,31 @@ fn validate_opencode_key(key: &OpenCodeConversationKey) -> Result<(), CoreError>
         return Err(invalid("session_id", "expected an OpenCode session ID"));
     }
     Ok(())
+}
+
+/// Derives the internal execution owner of an external binding.
+pub fn external_execution_owner(binding_id: &str) -> Result<String, CoreError> {
+    let id = binding_id
+        .strip_prefix("bnd_")
+        .and_then(|suffix| uuid::Uuid::parse_str(suffix).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| invalid("binding_id", "external binding has no valid internal owner"))?;
+    let mut bytes = *id.as_bytes();
+    // Reserved version-8 UUID namespace for external Worker receipt owners.
+    // The tag is explicitly rejected by native navigation and observer surfaces.
+    bytes[..4].copy_from_slice(b"tlex");
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    Ok(uuid::Uuid::from_bytes(bytes).to_string())
+}
+
+/// Whether a scope is reserved for external execution and must not be exposed as a Codex thread.
+pub fn is_external_execution_owner(value: &str) -> bool {
+    uuid::Uuid::parse_str(value)
+        .is_ok_and(|id| id.as_bytes().starts_with(b"tlex") && id.get_version_num() == 8)
+}
+
+pub(crate) fn is_external_thread_ref(value: &str) -> bool {
+    value.starts_with(EXTERNAL_THREAD_PREFIX) || is_external_execution_owner(value)
 }
 
 /// Whether a bounded string has the OpenCode session ID shape.

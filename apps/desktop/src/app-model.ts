@@ -806,6 +806,11 @@ function projectCallRow(
   };
 }
 
+// The reserved UUIDv8 namespace belongs to external Worker receipts.
+function isCodexNavigationUuid(value: string | null | undefined): value is string {
+  return isCanonicalUuid(value) && !/^746c6578-[0-9a-f]{4}-8/i.test(value.trim());
+}
+
 export function resolveSessionCodexChatTarget(
   session: ProjectSessionView,
   rawSnapshot: ObservationSnapshot | null
@@ -836,7 +841,7 @@ export function resolveSessionCodexChatTarget(
     }
     if (item.jobId) {
       const job = jobsById.get(item.jobId);
-      if (job && isCanonicalUuid(job.thread_uuid)) {
+      if (job && isCodexNavigationUuid(job.thread_uuid)) {
         return {
           source_id: sourceId,
           thread_uuid: job.thread_uuid.trim(),
@@ -846,7 +851,7 @@ export function resolveSessionCodexChatTarget(
     }
     if (item.requestId) {
       const req = requestsById.get(item.requestId);
-      if (req && isCanonicalUuid(req.thread_uuid)) {
+      if (req && isCodexNavigationUuid(req.thread_uuid)) {
         return {
           source_id: sourceId,
           thread_uuid: req.thread_uuid.trim(),
@@ -862,7 +867,7 @@ export function resolveSessionCodexChatTarget(
     if (job.source_id !== sourceId) {
       continue;
     }
-    if (isCanonicalUuid(job.thread_uuid)) {
+    if (isCodexNavigationUuid(job.thread_uuid)) {
       return {
         source_id: sourceId,
         thread_uuid: job.thread_uuid.trim(),
@@ -873,7 +878,7 @@ export function resolveSessionCodexChatTarget(
       if (
         req.source_id === sourceId &&
         req.job_id === job.id &&
-        isCanonicalUuid(req.thread_uuid)
+        isCodexNavigationUuid(req.thread_uuid)
       ) {
         return {
           source_id: sourceId,
@@ -885,12 +890,12 @@ export function resolveSessionCodexChatTarget(
   }
 
   // 3. Check requests matching this session within the same source.
-  if (isCanonicalUuid(session.threadUuid)) {
+  if (isCodexNavigationUuid(session.threadUuid)) {
     const targetUuid = session.threadUuid.trim();
     const matchingRequest = rawSnapshot.requests.find(
       (req) =>
         req.source_id === sourceId &&
-        isCanonicalUuid(req.thread_uuid) &&
+        isCodexNavigationUuid(req.thread_uuid) &&
         req.thread_uuid.trim().toLowerCase() === targetUuid.toLowerCase()
     );
     if (matchingRequest) {
@@ -4824,6 +4829,9 @@ export function projectWorkspaceSnapshot(
   // Incomplete identities are withheld and never attached by title, project_label, sessionId, or job_id.
   const accumulators = new Map<string, DiscoveredChatAccumulator>();
   const ensureChat = (identity: WorkspaceChatIdentity): DiscoveredChatAccumulator | null => {
+    if (!isCodexNavigationUuid(identity.thread_uuid)) {
+      return null;
+    }
     const chatKey = formatWorkspaceChatIdentityKey(identity);
     if (chatKey === null) {
       return null;

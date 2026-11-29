@@ -252,8 +252,7 @@ pub(crate) fn execute_operator_worker_backlog(
     let thread_uuid = request.thread_uuid().to_string();
     validate_canonical_thread_uuid(&thread_uuid)?;
 
-    let binding = core.get_binding(&binding_id)?;
-    if binding.thread_uuid != thread_uuid {
+    if core.worker_receipt_owner(&binding_id)? != thread_uuid {
         return Err(CoreError::Validation {
             field: "thread_uuid",
             reason: "thread_uuid does not match the current binding identity".to_string(),

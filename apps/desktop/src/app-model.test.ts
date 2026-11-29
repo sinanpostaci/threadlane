@@ -561,6 +561,17 @@ describe('app-model workspace and journal projection', () => {
     assert.equal(journal.otherActivity.items.length, 8);
   });
 
+  it('does not generate Codex navigation for an external Worker receipt owner', () => {
+    const externalOwner = '746c6578-1111-8222-8333-444444444444';
+    const snapshot = makeSnapshot({
+      jobs: [makeJob({ id: 'external-job', thread_uuid: externalOwner })],
+      requests: [makeRequest({ id: 'external-request', job_id: 'external-job', thread_uuid: externalOwner })],
+    });
+    const projection = projectDesktopWorkspace(snapshot, { nowMs: NOW_MS });
+    assert.ok(projection.selectedJournal);
+    assert.equal(projection.selectedJournal.codexTarget, null);
+  });
+
   it('resolves canonical CodexChatTarget scoped to the same source and deduplicates Open in Codex action', () => {
     assert.equal(isCanonicalUuid(UUID_CHAT_A), true);
     assert.equal(isCanonicalUuid('not-a-uuid-in-prose'), false);

@@ -13,6 +13,7 @@ use crate::error::Error;
 mod antigravity;
 mod linux;
 mod opencode;
+pub use opencode::{OpenCodeAdapter, VerifiedOpenCodeScope};
 
 pub(crate) const OPENCODE_BINDING_PATH: &str = "/v1/operator/client-conversations/opencode";
 pub(crate) const ANTIGRAVITY_OBSERVATION_PATH: &str =
@@ -83,6 +84,13 @@ pub struct OpenCodeScope {
     /// Single canonical directory authorized for observation.
     #[arg(long)]
     project: PathBuf,
+}
+
+impl OpenCodeScope {
+    /// Private Threadlane supervisor state directory selected by the operator.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
 }
 
 /// Antigravity App hook types supported by passive capture.

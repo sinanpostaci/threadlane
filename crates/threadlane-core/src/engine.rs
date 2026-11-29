@@ -2652,10 +2652,7 @@ impl Core {
     ) -> Result<(), CoreError> {
         let wakeup = Self::load_wakeup_tx(tx, binding_id)?;
         // External bindings reuse core storage, with no Codex queue target.
-        if wakeup
-            .thread_uuid
-            .starts_with(crate::client_conversations::EXTERNAL_THREAD_PREFIX)
-        {
+        if crate::client_conversations::is_external_thread_ref(&wakeup.thread_uuid) {
             return Ok(());
         }
         let next_status = match wakeup.status {

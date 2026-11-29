@@ -6,8 +6,8 @@ qualified Worker route.
 
 | Surface | Available in the prototype | Qualification still required |
 | --- | --- | --- |
-| OpenCode 2.4.2 local server for Desktop | Explicit enrollment and two read-only MCP tools, `status` and `backlog_list` | Native Desktop window and tab routing, original-chat delivery, Worker launch and acceptance |
-| Antigravity App 2.35.2 | Passive hook observation for an explicitly selected single-workspace project | Live App hook capture, authenticated hook-to-MCP correlation, an original-chat return path, and Worker acceptance |
+| OpenCode 2.4.2 local server for Desktop | Explicit enrollment, read-only MCP, and an opt-in guarded Worker pilot with open-session pull and ACK | Automatic window focus, push to an idle, busy or closed original chat, and acceptance with a live provider |
+| Antigravity App 2.35.2 | Passive hook collector for a selected single-workspace project, verified with fixture input | Authenticated App hook capture, hook-to-MCP correlation, an original-chat return path, and Worker acceptance |
 | OpenCode TUI, Antigravity CLI and IDE | No external chat adapter | Separate client qualification |
 
 An OpenCode tool result contains the selected server instance, original session
@@ -42,6 +42,8 @@ selected `XDG_DATA_HOME`.
     "servers": {
       "threadlane_read": {
         "type": "local",
+        "protocol": "legacy",
+        "codemode": false,
         "command": [
           "/opt/threadlane/bin/threadlane", "external-client", "opencode-mcp",
           "--state-dir", "/example/private/threadlane",
@@ -89,6 +91,49 @@ navigation is a separate acceptance step. See the
 [pinned MCP metadata source](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/mcp/client.ts#L899-L911)
 and the
 [pinned GUI API](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/plugin/src/gui/host-apis.ts#L1570-L1606).
+
+## OpenCode Worker pilot
+
+The Worker pilot is a separate, explicitly configured server. Use dedicated
+private Threadlane control, registry, plan, authority and session directories.
+Pass the same OpenCode port, executable, database and project options used by
+the read-only server. The supervised host uses the existing Worker authority
+and receipt formats. Its reserved internal owner is withheld from native
+observation and Codex navigation.
+
+1. Enroll the exact OpenCode session. Use
+   `threadlane-opencode-worker <scope-and-store-options> owner --server-pid <pid> --session <ses_id>`
+   to obtain the binding and internal authority owner for that session.
+2. Publish one root headless Worker task in the selected store. Prepare a
+   private strict v2 `OperatorApprovalIntentV2` input with that binding and
+   authority owner, approved repository, base, model and effort selection,
+   one Worker, exact task, and defined write scope and budgets.
+3. Use the same executable and configuration with
+   `prepare --server-pid <pid> --session <ses_id> --intent <private-file> --preview-dir <private-dir>`.
+   The preview takes no approval and starts no Worker. Show the exact scope
+   and subject digest to the human. Record the unchanged private preview with
+   `record --server-pid <pid> --session <ses_id> --preview <private-file> --confirm-subject <sha256> --operator-approved`
+   only after the human confirms it. The record confirms the original
+   OpenCode scope again and starts no Worker.
+4. Add a second OpenCode local MCP server with a direct command array for
+   `threadlane-opencode-worker <scope-and-store-options> mcp --host-executable <absolute-threadlane-host>`.
+   The server has no tool for creating or approving authority. Create the
+   storage-only Worker backlog item through the operator's scoped local
+   supervisor.
+5. In the approved chat, guard one start with the exact item, item revision,
+   approval and task. Pull the original host events and ACK only the returned
+   batch. Reconcile the original execution. Check the physical checkout and
+   the task's acceptance condition separately, then record one Done using
+   the returned result and delivery digests. A recorded failure or cancellation
+   remains Blocked and cannot complete. When a chat returns after a missed
+   result, read its original receipt and result.
+
+The adapter leaves the OpenCode local HTTP password out of the supervised
+Worker host environment. OpenCode can be closed while a Worker finishes.
+When the local server resumes with the same endpoint and database file, the
+original chat can retrieve the result by its exact receipt. The adapter
+provides no offer to bring a window to the foreground and sends no user
+message or paid prompt on behalf of the result.
 
 ## Antigravity App hooks
 
@@ -159,11 +204,26 @@ Those tests use fixtures. Real client qualification is tracked independently:
   stdio adapter and reported an MCP connection. Their V2 API verified
   same-title independent sessions, separately enrolled linked and forked
   sessions, wrong project and process refusal, and original binding reuse after
-  server restart.
-  The probe made no model calls.
-- The Antigravity App and AGY CLI package versions were inspected. The
-  Antigravity hook contract was checked against Google's documentation.
-- OpenCode Desktop window focus, Antigravity App native hook-to-MCP
-  correlation, and real Worker delivery and completion in either client remain
-  open. No capability or approval is inferred from a socket connection,
-  permission dialog or OS notification.
+  server restart. A separate probe used a static loopback response fixture to
+  drive concurrent actual MCP calls. Each chat read its own backlog.
+- The installed OpenCode Desktop 2.4.2 was also tested in an isolated virtual
+  display. Each manually opened session showed its own original frame for the
+  same project. After both sessions were given the same title, the native
+  search listed two separate rows. Automatic adapter-initiated focus remains
+  unqualified.
+- The OpenCode Worker canary used the actual installed OpenCode server with a
+  deterministic loopback model response fixture and a deterministic Worker
+  executable. Two same-project chats started approved isolated Workers,
+  refused a cross-chat start, and recovered both original results after
+  OpenCode server restart. Separate physical checks validated the exact file
+  bytes. Each chat recorded one Done and the original ACK and Done receipts
+  replayed without additional Worker invocations. Neither task produced a
+  human question event. A supervised busy Worker was cancelled from its own
+  chat after a cross-chat cancellation attempt was refused, and its original
+  cancellation reconciled to Blocked. Real provider/model inference remains
+  unqualified.
+- The installed Antigravity App 2.35.2 launched in a fresh isolated profile.
+  It reached the account sign-in gate and emitted zero hook events. Google’s
+  public hook and MCP App contracts are separate, and they did not establish
+  an authenticated original-conversation identity for a later MCP call.
+  Authenticated App hook capture and Worker operation remain unqualified.

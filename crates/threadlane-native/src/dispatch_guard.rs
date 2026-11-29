@@ -277,6 +277,63 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T, GuardedDispatchError>>,
 {
+    guarded_dispatch_until(
+        authority,
+        binding_id,
+        thread_uuid,
+        approval_id,
+        task_id,
+        expected_subject_digest,
+        admission_deadline,
+        false,
+        op,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn with_guarded_external_dispatch_until<T, F, Fut>(
+    authority: &Arc<AuthorityStore>,
+    scope: &threadlane::external_clients::VerifiedOpenCodeScope,
+    approval_id: &str,
+    task_id: &str,
+    admission_deadline: Option<Instant>,
+    op: F,
+) -> Result<T, GuardedDispatchError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, GuardedDispatchError>>,
+{
+    guarded_dispatch_until(
+        authority,
+        scope.binding_id(),
+        scope.authority_owner(),
+        approval_id,
+        task_id,
+        None,
+        admission_deadline,
+        true,
+        op,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn guarded_dispatch_until<T, F, Fut>(
+    authority: &Arc<AuthorityStore>,
+    binding_id: &str,
+    thread_uuid: &str,
+    approval_id: &str,
+    task_id: &str,
+    expected_subject_digest: Option<&str>,
+    admission_deadline: Option<Instant>,
+    external_client: bool,
+    op: F,
+) -> Result<T, GuardedDispatchError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, GuardedDispatchError>>,
+{
     let checked_approval_id = validate_approval_id(approval_id)?;
     let checked_task_id = validate_identifier("task_id", task_id).map_err(|_| {
         GuardedDispatchError::pre_effect(
@@ -334,10 +391,13 @@ where
         ));
     };
 
+    let external_codex_worker = external_client
+        && threadlane_core::client_conversations::is_external_execution_owner(&checked_thread_uuid);
     if task.provider.is_none()
-        || task.adapter == ToolAdapter::CodexCli
         || task.profile_id.is_none()
         || task.command_key.is_none()
+        || (task.adapter == ToolAdapter::CodexCli
+            && !(external_codex_worker && task.is_frozen_headless_worker()))
     {
         return Err(GuardedDispatchError::pre_effect(
             "native_route_required",
