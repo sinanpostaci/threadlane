@@ -148,6 +148,62 @@ fn app_observations_ignore_late_and_duplicate_events_and_cannot_create_bindings(
 }
 
 #[test]
+fn distinct_same_tick_app_hooks_remain_ambiguous_in_either_arrival_order() {
+    use AntigravityHookEvent::{AmbiguousSameTick, PreInvocation, SessionStart, StopBackground};
+
+    let mut core = Core::open(":memory:").unwrap();
+    let observation = |instance: char, event, observed_at_ms| AntigravityObservation {
+        instance: instance.to_string().repeat(64),
+        conversation_id: AGY.into(),
+        project: "/project".into(),
+        process_ticks: 14,
+        observed_at_ms,
+        event,
+    };
+
+    for (instance, events) in [
+        ('a', [(SessionStart, 100), (StopBackground, 105)]),
+        ('b', [(StopBackground, 105), (SessionStart, 100)]),
+    ] {
+        assert!(core
+            .record_antigravity_observation(&observation(instance, events[0].0, events[0].1))
+            .unwrap());
+        assert!(!core
+            .record_antigravity_observation(&observation(instance, events[0].0, 110))
+            .unwrap());
+        assert!(core
+            .record_antigravity_observation(&observation(instance, events[1].0, events[1].1))
+            .unwrap());
+        assert!(!core
+            .record_antigravity_observation(&observation(instance, events[1].0, 110))
+            .unwrap());
+        assert!(!core
+            .record_antigravity_observation(&observation(instance, PreInvocation, 110))
+            .unwrap());
+    }
+    let first = observation('a', AmbiguousSameTick, 100);
+    let second = observation('b', AmbiguousSameTick, 100);
+    assert_eq!(
+        core.antigravity_observations("/project").unwrap(),
+        vec![second, first]
+    );
+    assert!(core
+        .record_antigravity_observation(&observation('c', AmbiguousSameTick, 101))
+        .is_err());
+
+    let next_tick = AntigravityObservation {
+        process_ticks: 15,
+        ..observation('a', PreInvocation, 99)
+    };
+    assert!(core.record_antigravity_observation(&next_tick).unwrap());
+    assert!(core
+        .antigravity_observations("/project")
+        .unwrap()
+        .contains(&next_tick));
+    assert!(core.list_bindings().unwrap().is_empty());
+}
+
+#[test]
 fn important_external_activity_cannot_queue_a_codex_wakeup() {
     let mut core = Core::open(":memory:").unwrap();
     let binding = core

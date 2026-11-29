@@ -149,6 +149,52 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn hook_process_cannot_attest_its_own_executable_as_app_ancestry() {
+        let process = linux::process(std::process::id()).unwrap();
+        let current_executable = linux::executable(process.pid).unwrap();
+        assert!(antigravity_instance(process, &current_executable).is_err());
+    }
+
+    #[test]
+    fn app_hook_reports_stop_background_and_refuses_unproven_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = fs::canonicalize(dir.path()).unwrap();
+        let capture = |event, idle: Option<bool>| {
+            let mut payload = json!({
+                "conversationId": "272dcfaa-f187-45b2-96b3-acde79efc9a3",
+                "workspacePaths": [&project],
+            });
+            if let Some(idle) = idle {
+                payload["fullyIdle"] = idle.into();
+            }
+            hook_observation(
+                &serde_json::to_vec(&payload).unwrap(),
+                &project,
+                event,
+                "a".repeat(64),
+                100,
+                500,
+            )
+        };
+        assert_eq!(
+            capture(AntigravityEvent::SessionStart, None).unwrap().event,
+            AntigravityHookEvent::SessionStart
+        );
+        assert_eq!(
+            capture(AntigravityEvent::PreInvocation, None)
+                .unwrap()
+                .event,
+            AntigravityHookEvent::PreInvocation
+        );
+        assert_eq!(
+            capture(AntigravityEvent::Stop, Some(false)).unwrap().event,
+            AntigravityHookEvent::StopBackground
+        );
+        assert!(capture(AntigravityEvent::Stop, None).is_err());
+        assert!(<AntigravityEvent as clap::ValueEnum>::from_str("closed", false).is_err());
+    }
+
+    #[test]
     fn app_hook_discards_prose_and_fails_closed_on_an_ambiguous_project() {
         let dir = tempfile::tempdir().unwrap();
         let canonical = fs::canonicalize(dir.path()).unwrap();

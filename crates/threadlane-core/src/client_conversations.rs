@@ -31,9 +31,10 @@ pub struct AntigravityObservation {
     pub project: String,
     /// Monotonic start time of the local hook process, in Linux clock ticks.
     pub process_ticks: u64,
-    /// Wall-clock capture time in milliseconds since the Unix epoch.
+    /// Wall-clock capture time in milliseconds since the Unix epoch. An ambiguity reports
+    /// the earliest capture time of the first conflicting pair.
     pub observed_at_ms: u64,
-    /// Bounded lifecycle event. This is an observation, not persisted liveness.
+    /// Bounded historical observation.
     pub event: AntigravityHookEvent,
 }
 
@@ -49,6 +50,8 @@ pub enum AntigravityHookEvent {
     StopIdle,
     /// Stop hook reports that background activity remains.
     StopBackground,
+    /// Distinct hook events share the same process start tick and their order is unknown.
+    AmbiguousSameTick,
 }
 
 pub(crate) const EXTERNAL_THREAD_PREFIX: &str = "external:";
@@ -152,9 +155,9 @@ impl Core {
         Ok(observations)
     }
 
-    /// Stores the last processed App hook observation for an exact instance and conversation.
-    /// Duplicate and late invocations are ignored. An ambiguous context never replaces one recorded
-    /// for another project.
+    /// Stores the historical App hook snapshot for one exact instance, conversation and project.
+    /// Duplicate and older process ticks are ignored. Distinct events at the same highest tick
+    /// produce an explicit ambiguity that persists until a higher process tick arrives.
     pub fn record_antigravity_observation(
         &mut self,
         observation: &AntigravityObservation,
@@ -169,27 +172,64 @@ impl Core {
                 "expected a canonical non-nil UUID",
             ));
         }
-        let json_event = serde_json::to_string(&observation.event)?;
-        let updated = self.conn.execute(
+        if observation.event == AntigravityHookEvent::AmbiguousSameTick {
+            return Err(invalid("event", "expected an App hook event"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = tx
+            .query_row(
+                "SELECT project, process_ticks, observed_at_ms, event
+                 FROM antigravity_hook_observation_v1
+                 WHERE instance = ?1 AND conversation_id = ?2",
+                params![observation.instance, observation.conversation_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, u64>(1)?,
+                        row.get::<_, u64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let mut event = observation.event;
+        let mut observed_at_ms = observation.observed_at_ms;
+        if let Some((project, ticks, previous_capture, previous_event)) = previous {
+            if project != observation.project || ticks > observation.process_ticks {
+                return Ok(false);
+            }
+            if ticks == observation.process_ticks {
+                let previous: AntigravityHookEvent = serde_json::from_str(&previous_event)?;
+                if previous == event || previous == AntigravityHookEvent::AmbiguousSameTick {
+                    return Ok(false);
+                }
+                observed_at_ms = observed_at_ms.min(previous_capture);
+                event = AntigravityHookEvent::AmbiguousSameTick;
+            }
+        }
+
+        let json_event = serde_json::to_string(&event)?;
+        tx.execute(
             "INSERT INTO antigravity_hook_observation_v1 (
                 instance, conversation_id, project, process_ticks, observed_at_ms, event
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (instance, conversation_id) DO UPDATE SET
                 process_ticks = excluded.process_ticks,
                 observed_at_ms = excluded.observed_at_ms,
-                event = excluded.event
-             WHERE antigravity_hook_observation_v1.project = excluded.project
-             AND antigravity_hook_observation_v1.process_ticks < excluded.process_ticks",
+                event = excluded.event",
             params![
                 observation.instance,
                 observation.conversation_id,
                 observation.project,
                 observation.process_ticks,
-                observation.observed_at_ms,
+                observed_at_ms,
                 json_event
             ],
         )?;
-        Ok(updated == 1)
+        tx.commit()?;
+        Ok(true)
     }
 }
 
