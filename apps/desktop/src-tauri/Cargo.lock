@@ -4884,6 +4884,7 @@ name = "threadlane-authority"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5059,9 +5060,12 @@ name = "threadlane-plans"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 1.0.69",
  "threadlane-registry",
  "uuid",

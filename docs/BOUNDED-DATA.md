@@ -109,3 +109,30 @@ When `ThreadlaneMcpServer` returns a structured tool response via `rmcp::model::
 
 - **Trusted Helpers**: `Core::list_bindings` and `Core::list_wakeup_retries` are internal/CLI trusted operations (not exposed as MCP tools) and remain unpaged.
 - **Deferred Disk Retention**: Milestone 2A guarantees bounded memory and wire sizes per request/response and `O(1)` per-mutation idempotency storage in `command_dedup`. Total lifetime SQLite file size across historical runs, revisions, questions, events, and idempotency keys remains linear (`O(N)`) on disk; retention/archival pruning is deferred to a future milestone.
+
+## Plan and authority ledgers
+
+The plan and authority stores continue to read and write version 1 JSON while
+the next committed state fits within 256 plans or approvals and 1 MiB per
+store. The first successful mutation beyond either threshold converts that
+store into a private SQLite database indexed by record identity and binding.
+The existing per-plan revision limit, per-record validation, and response
+budgets still apply. Plan revisions, delivery receipts, approval IDs,
+subject digests, and exact approval replay retain their original values.
+
+Conversion holds the original cross-process writer lock. It commits and
+syncs a private database before atomically replacing `plans.json` or
+`approvals.json` with a version 2 marker. If conversion stops before the
+marker rename, readers continue to use the complete legacy JSON and a later
+conversion rebuilds the unpublished database from that JSON. An oversized first
+write creates a valid empty JSON baseline before publishing its database.
+The marker and its matching `plans.sqlite3` or `approvals.sqlite3` form one
+store. A missing marker or a missing or invalid companion fails validation. Back up the complete
+private store directory with its writers quiesced.
+
+Binaries that only support version 1 reject the marker. Use a package with
+indexed-storage support for every process that accesses a converted store.
+Static readers open the committed database read-only without creating the
+store or acquiring the legacy writer lock. An interrupted indexed mutation
+that leaves a hot rollback journal requires a normal writer open before a
+static reader can read that database again.

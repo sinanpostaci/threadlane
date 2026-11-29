@@ -382,7 +382,7 @@ impl ScopedWorkflow {
             ));
         }
         let registry = RegistryStore::read_snapshot_readonly_at(registry_dir)?;
-        let revisions = PlanStore::read_snapshot_readonly_at(plans_dir)?;
+        let revisions = PlanStore::read_plan_readonly_at(plans_dir, plan_id)?;
         let target = revisions
             .iter()
             .find(|candidate| {
@@ -416,7 +416,7 @@ impl ScopedWorkflow {
     ) -> Result<ReadonlySaveDraftReceipts, WorkflowError> {
         let validated_binding = validate_identifier("binding_id", binding_id)?;
         let registry = RegistryStore::read_snapshot_readonly_at(registry_dir)?;
-        let revisions = PlanStore::read_snapshot_readonly_at(plans_dir)?;
+        let revisions = PlanStore::read_binding_readonly_at(plans_dir, &validated_binding)?;
         let (journal_path, _) = journal_paths_for_binding(plans_dir, &validated_binding)?;
         let journal = read_journal_readonly(plans_dir, &journal_path, &validated_binding)?;
 
@@ -590,7 +590,8 @@ impl ScopedWorkflow {
         let requested_limit =
             validate_page_limit(limit, DEFAULT_PLAN_LIST_LIMIT, MAX_PLAN_LIST_LIMIT)?;
         let registry_snapshot = self.registry.snapshot()?;
-        let all_revisions = self.plans.snapshot()?;
+        let all_revisions =
+            PlanStore::read_binding_readonly_at(self.plans.dir(), &self.binding_id)?;
 
         // Group latest revision per plan_id for own binding only (in deterministic ascending plan_id order).
         let mut latest_by_plan: BTreeMap<String, PlanRevision> = BTreeMap::new();

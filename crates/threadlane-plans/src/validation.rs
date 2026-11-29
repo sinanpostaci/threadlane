@@ -34,13 +34,13 @@ pub const MAX_WRITE_PATHS_PER_TASK: usize = 64;
 /// Maximum byte length for a single repository-relative write path entry.
 pub const MAX_WRITE_PATH_BYTES: usize = 512;
 
-/// Maximum number of distinct plans permitted in a single [`crate::PlanStore`].
+/// Maximum number of distinct plans retained in the legacy JSON format before conversion.
 pub const MAX_PLANS_IN_STORE: usize = 256;
 
 /// Maximum number of revisions retained per plan in a single [`crate::PlanStore`].
 pub const MAX_REVISIONS_PER_PLAN: usize = 256;
 
-/// Maximum byte size (1 MiB) permitted when reading `plans.json` from disk.
+/// Maximum byte size (1 MiB) of the legacy JSON format before conversion.
 pub const MAX_PLAN_STORE_BYTES: usize = 1_048_576;
 
 /// Validates that `revision` does not exceed [`MAX_JS_SAFE_REVISION`].

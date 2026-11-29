@@ -167,9 +167,9 @@ impl WorkspaceHistoryDiagnostic {
 pub struct WorkspaceHistoryStores<'a> {
     /// Existing private (`0700`) workflow/plans directory holding `coworker-workflow-*.json` and `coworker-controller-*.json`.
     pub plans_dir: &'a Path,
-    /// Optional already-opened [`PlanStore`] handle (inspected via `PlanStore::read_snapshot_readonly_at` without creating `plans.lock`).
+    /// Optional already-opened [`PlanStore`] handle (inspected via `PlanStore::read_binding_readonly_at` without creating `plans.lock`).
     pub plan_store: Option<&'a PlanStore>,
-    /// Optional already-opened [`AuthorityStore`] handle (inspected via `AuthorityStore::snapshot_readonly` without creating `authority.lock`).
+    /// Optional already-opened [`AuthorityStore`] handle (inspected via `AuthorityStore::read_binding_readonly_at` without creating `authority.lock`).
     pub authority_store: Option<&'a AuthorityStore>,
     /// Optional existing private (`0700`) authority directory when no [`AuthorityStore`] handle is held.
     pub authority_dir: Option<&'a Path>,
@@ -352,8 +352,12 @@ pub fn read_scoped_workspace_job_histories(
         &mut plan_lookup_degraded,
         &mut diagnostics,
     );
-    let authority_records_by_id =
-        load_authority_records_readonly(stores, &mut degraded, &mut diagnostics);
+    let authority_records_by_id = load_authority_records_readonly(
+        &chat_identity.binding_id,
+        stores,
+        &mut degraded,
+        &mut diagnostics,
+    );
     let authority_store_configured =
         stores.authority_store.is_some() || stores.authority_dir.is_some();
     let authority_store_degraded = authority_store_configured && authority_records_by_id.is_none();
@@ -1258,8 +1262,12 @@ pub fn read_legacy_plan_external_resolutions_readonly(
         &mut _plan_lookup_degraded,
         &mut diagnostics,
     );
-    let authority_records_by_id =
-        load_authority_records_readonly(stores, &mut _degraded, &mut diagnostics);
+    let authority_records_by_id = load_authority_records_readonly(
+        &chat_identity.binding_id,
+        stores,
+        &mut _degraded,
+        &mut diagnostics,
+    );
     let authority_store_configured =
         stores.authority_store.is_some() || stores.authority_dir.is_some();
     let verified_sessions_root =
@@ -4759,14 +4767,14 @@ fn load_plan_revisions_readonly(
     let plan_dir = stores.plan_store.map_or(stores.plans_dir, PlanStore::dir);
     if stores.plan_store.is_none()
         && matches!(
-            fs::symlink_metadata(plan_dir.join("plans.json")),
+            fs::symlink_metadata(plan_dir),
             Err(ref err) if err.kind() == ErrorKind::NotFound
         )
     {
         return snapshot;
     }
 
-    match PlanStore::read_snapshot_readonly_at(plan_dir) {
+    match PlanStore::read_binding_readonly_at(plan_dir, &chat_identity.binding_id) {
         Ok(revisions) => {
             snapshot.loaded = true;
             for rev in revisions {
@@ -4795,25 +4803,21 @@ fn load_plan_revisions_readonly(
 }
 
 fn load_authority_records_readonly(
+    binding_id: &str,
     stores: &WorkspaceHistoryStores<'_>,
     degraded: &mut bool,
     diagnostics: &mut Vec<WorkspaceHistoryDiagnostic>,
 ) -> Option<BTreeMap<String, ApprovalRecord>> {
     let records_res = if let Some(auth_store) = stores.authority_store {
-        if !auth_store.approvals_path().exists() {
-            return Some(BTreeMap::new());
-        }
-        Some(auth_store.snapshot_readonly())
+        Some(AuthorityStore::read_binding_readonly_at(
+            auth_store.dir(),
+            binding_id,
+        ))
     } else if let Some(auth_dir) = stores.authority_dir {
         match fs::symlink_metadata(auth_dir) {
-            Ok(_) => {
-                if !auth_dir.join("approvals.json").exists()
-                    && verify_existing_private_dir(auth_dir).is_ok()
-                {
-                    return Some(BTreeMap::new());
-                }
-                Some(AuthorityStore::read_snapshot_readonly_at(auth_dir))
-            }
+            Ok(_) => Some(AuthorityStore::read_binding_readonly_at(
+                auth_dir, binding_id,
+            )),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 *degraded = true;
                 diagnostics.push(WorkspaceHistoryDiagnostic::new(

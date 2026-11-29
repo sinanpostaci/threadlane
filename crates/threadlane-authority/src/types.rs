@@ -24,10 +24,10 @@ pub const APPROVALS_FILE_NAME: &str = "approvals.json";
 /// Filename for the stable cross-process lock file inside the authority directory.
 pub const APPROVALS_LOCK_FILE_NAME: &str = "authority.lock";
 
-/// Maximum byte size permitted when reading or writing `approvals.json` (`1 MiB`).
+/// Maximum byte size (1 MiB) of the legacy JSON format before conversion.
 pub const MAX_AUTHORITY_STORE_BYTES: usize = 1_048_576;
 
-/// Maximum number of approval records retained in a single [`crate::AuthorityStore`].
+/// Maximum number of approvals retained in the legacy JSON format before conversion.
 pub const MAX_APPROVALS_IN_STORE: usize = 256;
 
 /// Maximum number of tasks that may be selected in a single [`OperatorApprovalRequest`].

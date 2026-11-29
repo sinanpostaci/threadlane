@@ -29,6 +29,8 @@
 pub mod compiler;
 /// Structured domain, validation, store, compiler, and reconciliation error types.
 pub mod error;
+#[doc(hidden)]
+pub mod indexed_ledger;
 /// Pure task diff, cancellation, proven-stop, and replacement admission reconciliation.
 pub mod reconcile;
 /// Persistent cross-process locked versioned plan ledger (`PlanStore`).
@@ -166,6 +168,211 @@ mod tests {
             }],
             default_profile_id: Some("profile-default".to_string()),
         }
+    }
+
+    fn indexed_test_draft(plan_id: String, binding_id: String, tasks: Vec<PlanTask>) -> PlanChange {
+        PlanChange::SaveDraft {
+            plan_id,
+            binding_id,
+            profile_id: "profile-default".to_string(),
+            profile_revision: 1,
+            summary: "Indexed storage fixture".to_string(),
+            tasks,
+        }
+    }
+
+    fn indexed_test_save(store: &PlanStore, idx: usize) -> PlanRevision {
+        store
+            .change_at(
+                0,
+                indexed_test_draft(
+                    format!("plan-{idx:03}"),
+                    format!("binding-{}", idx % 10),
+                    vec![sample_task(
+                        "task",
+                        WorkflowRole::Coder,
+                        Difficulty::Easy,
+                        vec![],
+                        vec!["src/lib.rs"],
+                    )],
+                ),
+                idx as i64,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn indexed_plan_count_migration_preserves_parallel_scoped_history() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("plans");
+        let store = PlanStore::open(&dir).unwrap();
+        let first = indexed_test_save(&store, 0);
+        let published = store
+            .change_at(
+                first.revision,
+                PlanChange::Publish {
+                    plan_id: first.plan_id.clone(),
+                    revision: first.revision,
+                },
+                1,
+            )
+            .unwrap();
+        let legacy_digest = compile_plan_revision(&published, &sample_registry_snapshot(1))
+            .unwrap()
+            .plan_digest;
+        for idx in 1..255 {
+            indexed_test_save(&store, idx);
+        }
+        let json_path = dir.join("plans.json");
+        let db_path = dir.join("plans.sqlite3");
+        assert!(fs::metadata(&json_path).unwrap().len() < MAX_PLAN_STORE_BYTES as u64);
+        assert!(!db_path.exists());
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for idx in 255..257 {
+                let start = &start;
+                let dir = &dir;
+                scope.spawn(move || {
+                    let independent_writer = PlanStore::open(dir).unwrap();
+                    start.wait();
+                    indexed_test_save(&independent_writer, idx);
+                });
+            }
+            start.wait();
+            let snapshot = PlanStore::read_snapshot_readonly_at(&dir).unwrap();
+            assert!((255..=257).contains(&snapshot.len()));
+        });
+        assert!(db_path.exists());
+        for idx in 257..300 {
+            indexed_test_save(&store, idx);
+        }
+        let reopened = PlanStore::open(&dir).unwrap();
+        assert_eq!(reopened.snapshot().unwrap().len(), 300);
+        let scoped = PlanStore::read_binding_readonly_at(&dir, "binding-0").unwrap();
+        assert_eq!(scoped.len(), 30);
+        assert!(scoped
+            .iter()
+            .all(|revision| revision.binding_id == "binding-0"));
+        assert_eq!(scoped[0], published);
+        assert_eq!(
+            compile_plan_revision(&scoped[0], &sample_registry_snapshot(1))
+                .unwrap()
+                .plan_digest,
+            legacy_digest,
+        );
+        assert_eq!(
+            reopened
+                .delivery_receipt(&published.plan_id, published.revision)
+                .unwrap(),
+            Some(published.delivery_receipt()),
+        );
+        assert!(matches!(
+            reopened.change_at(
+                0,
+                indexed_test_draft(
+                    published.plan_id.clone(),
+                    "binding-other".into(),
+                    published.tasks.clone(),
+                ),
+                4
+            ),
+            Err(PlanError::StaleRevision { .. })
+        ));
+        assert!(matches!(
+            reopened.change_at(
+                1,
+                indexed_test_draft(
+                    published.plan_id.clone(),
+                    "binding-other".into(),
+                    published.tasks.clone(),
+                ),
+                4
+            ),
+            Err(PlanError::BindingMismatch { .. })
+        ));
+        let replay = reopened
+            .change(
+                published.revision,
+                PlanChange::Publish {
+                    plan_id: published.plan_id.clone(),
+                    revision: published.revision,
+                },
+            )
+            .unwrap();
+        assert_eq!(published, replay);
+        let old_parser =
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&json_path).unwrap()).unwrap();
+        assert_ne!(old_parser["schema_version"], PLAN_STORE_SCHEMA_VERSION);
+        assert!(old_parser.get("revisions").is_none());
+        fs::remove_file(dir.join("plans.lock")).unwrap();
+        let before = fs::read(&db_path).unwrap();
+        assert_eq!(
+            PlanStore::read_plan_readonly_at(&dir, &published.plan_id).unwrap(),
+            vec![published]
+        );
+        assert_eq!(fs::read(&db_path).unwrap(), before);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        fs::remove_file(&json_path).unwrap();
+        assert!(matches!(
+            PlanStore::read_snapshot_readonly_at(&dir),
+            Err(PlanError::CorruptStore(_))
+        ));
+        assert!(PlanStore::open(&dir).is_err());
+        assert!(!json_path.exists());
+        assert_eq!(fs::read(&db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn plan_revision_larger_than_legacy_ledger_round_trips_at_public_entrypoint() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("plans");
+        let store = PlanStore::open(&dir).unwrap();
+        let tasks: Vec<_> = (0..20)
+            .map(|idx| {
+                let mut task = sample_task(
+                    &format!("task-{idx}"),
+                    WorkflowRole::Coder,
+                    Difficulty::Easy,
+                    vec![],
+                    vec!["src/lib.rs"],
+                );
+                task.instruction = "a".repeat(MAX_TASK_INSTRUCTION_BYTES);
+                task
+            })
+            .collect();
+        assert!(serde_json::to_vec(&tasks).unwrap().len() > MAX_PLAN_STORE_BYTES);
+        let plan_id = "large-plan".to_string();
+        let draft = store
+            .change(
+                0,
+                indexed_test_draft(plan_id.clone(), "binding-large".into(), tasks),
+            )
+            .unwrap();
+        let published = store
+            .change(
+                1,
+                PlanChange::Publish {
+                    plan_id: plan_id.clone(),
+                    revision: 1,
+                },
+            )
+            .unwrap();
+        let received = store
+            .change(
+                1,
+                PlanChange::Receive {
+                    plan_id: plan_id.clone(),
+                    revision: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(published.tasks, draft.tasks);
+        assert_eq!(received.tasks, draft.tasks);
+        assert_eq!(
+            PlanStore::read_plan_readonly_at(dir, &plan_id).unwrap(),
+            vec![received]
+        );
     }
 
     #[test]

@@ -5,8 +5,9 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use threadlane_authority::{
-    verify_approval_record_integrity, ApprovalRecord, ApprovedTaskRecord, APPROVALS_FILE_NAME,
-    AUTHORITY_SCHEMA_VERSION, MAX_APPROVALS_IN_STORE, MAX_AUTHORITY_STORE_BYTES,
+    verify_approval_record_integrity, ApprovalRecord, ApprovedTaskRecord, AuthorityStore,
+    APPROVALS_FILE_NAME, AUTHORITY_SCHEMA_VERSION, MAX_APPROVALS_IN_STORE,
+    MAX_AUTHORITY_STORE_BYTES,
 };
 use threadlane_core::observation::{
     read_core_state_readonly, sanitize_observation_summary, validate_existing_private_dir_readonly,
@@ -22,8 +23,9 @@ use threadlane_host::{
     TaskLifecycleProjection, TaskReviewLifecycleStatus, TaskRunReceipt, RUNTIME_STATE_SUBDIR,
     TASK_RECEIPTS_FILENAME, WORK_AREA_SUBDIR,
 };
+use threadlane_plans::indexed_ledger::LedgerFile;
 use threadlane_plans::{
-    validate_plan_revision, PlanRevision, PlanStatus, PlanTask, MAX_PLAN_STORE_BYTES,
+    validate_plan_revision, PlanRevision, PlanStatus, PlanStore, PlanTask, MAX_PLAN_STORE_BYTES,
     MAX_REVISIONS_PER_PLAN, PLAN_STORE_SCHEMA_VERSION,
 };
 
@@ -317,6 +319,58 @@ pub(super) fn read_bounded_private_file_readonly(
     Ok(Some(bytes))
 }
 
+enum ObservedLedger {
+    Missing,
+    Legacy(Vec<u8>),
+    Indexed,
+}
+
+fn read_observation_ledger(
+    dir: &Path,
+    file_name: &str,
+    legacy_limit: usize,
+) -> Result<ObservedLedger, ()> {
+    match fs::symlink_metadata(dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ObservedLedger::Missing)
+        }
+        Err(_) => return Err(()),
+        Ok(_) => {}
+    }
+
+    validate_existing_private_dir_readonly(dir).map_err(|_| ())?;
+    let path = dir.join(file_name);
+    let file = LedgerFile::open(&path).map_err(|_| ())?;
+    match file {
+        LedgerFile::Missing => Ok(ObservedLedger::Missing),
+        LedgerFile::Indexed => {
+            validate_existing_private_file_readonly(&path, u64::MAX).map_err(|_| ())?;
+            Ok(ObservedLedger::Indexed)
+        }
+        LedgerFile::Legacy(file) => {
+            let meta = file.metadata().map_err(|_| ())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o777 != 0o600 {
+                    return Err(());
+                }
+            }
+            if meta.len() > legacy_limit as u64 {
+                return Err(());
+            }
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            file.take(legacy_limit as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| ())?;
+            if bytes.len() > legacy_limit {
+                return Err(());
+            }
+            Ok(ObservedLedger::Legacy(bytes))
+        }
+    }
+}
+
 fn extract_raw_string_field(value: &serde_json::Value, key: &str) -> Option<String> {
     let raw = value.get(key)?.as_str()?;
     threadlane_plans::validate_identifier("id", raw).ok()
@@ -334,18 +388,36 @@ fn load_latest_plan_revisions(
     plans_dir: &Path,
     warnings: &mut Vec<String>,
 ) -> BTreeMap<String, PlanRevision> {
-    let bytes = match read_bounded_private_file_readonly(
-        plans_dir,
-        PLANS_LEDGER_FILE_NAME,
-        MAX_PLAN_STORE_BYTES,
-    ) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return BTreeMap::new(),
-        Err(()) => {
-            push_unique_warning(warnings, WARN_PLAN_LEDGER_INVALID);
-            return BTreeMap::new();
-        }
-    };
+    let bytes =
+        match read_observation_ledger(plans_dir, PLANS_LEDGER_FILE_NAME, MAX_PLAN_STORE_BYTES) {
+            Ok(ObservedLedger::Legacy(bytes)) => bytes,
+            Ok(ObservedLedger::Missing) => return BTreeMap::new(),
+            Ok(ObservedLedger::Indexed) => {
+                let revisions = match PlanStore::read_snapshot_readonly_at(plans_dir) {
+                    Ok(revisions) => revisions,
+                    Err(_) => {
+                        push_unique_warning(warnings, WARN_PLAN_LEDGER_INVALID);
+                        return BTreeMap::new();
+                    }
+                };
+                let mut latest = BTreeMap::new();
+                for revision in revisions {
+                    latest.insert(revision.plan_id.clone(), revision);
+                }
+                latest.retain(|_, revision| {
+                    if revision.status == PlanStatus::Superseded {
+                        push_unique_warning(warnings, WARN_PLAN_ENTRY_INVALID);
+                        return false;
+                    }
+                    true
+                });
+                return latest;
+            }
+            Err(()) => {
+                push_unique_warning(warnings, WARN_PLAN_LEDGER_INVALID);
+                return BTreeMap::new();
+            }
+        };
 
     let envelope: RawPlanLedgerEnvelope = match serde_json::from_slice(&bytes) {
         Ok(env) => env,
@@ -433,6 +505,7 @@ fn load_latest_plan_revisions(
     latest_by_plan
 }
 
+#[derive(Default)]
 pub(super) struct LoadedApprovals {
     pub(super) ledger_corrupt: bool,
     pub(super) valid_by_target: BTreeMap<(String, u64), Vec<ApprovalRecord>>,
@@ -441,19 +514,39 @@ pub(super) struct LoadedApprovals {
 }
 
 fn load_verified_approvals(authority_dir: &Path, warnings: &mut Vec<String>) -> LoadedApprovals {
-    let bytes = match read_bounded_private_file_readonly(
+    let bytes = match read_observation_ledger(
         authority_dir,
         APPROVALS_FILE_NAME,
         MAX_AUTHORITY_STORE_BYTES,
     ) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            return LoadedApprovals {
-                ledger_corrupt: false,
-                valid_by_target: BTreeMap::new(),
-                corrupt_targets: BTreeSet::new(),
-                corrupt_plan_ids: BTreeSet::new(),
+        Ok(ObservedLedger::Legacy(bytes)) => bytes,
+        Ok(ObservedLedger::Missing) => return LoadedApprovals::default(),
+        Ok(ObservedLedger::Indexed) => {
+            let records = match AuthorityStore::read_snapshot_readonly_at(authority_dir) {
+                Ok(records) => records,
+                Err(_) => {
+                    push_unique_warning(warnings, WARN_APPROVAL_LEDGER_INVALID);
+                    return LoadedApprovals {
+                        ledger_corrupt: true,
+                        ..LoadedApprovals::default()
+                    };
+                }
             };
+            let mut approvals = LoadedApprovals::default();
+            for record in records {
+                let target = (record.plan_id.clone(), record.plan_revision);
+                if is_safe_repository_path(&record.repository_path) {
+                    approvals
+                        .valid_by_target
+                        .entry(target)
+                        .or_default()
+                        .push(record);
+                } else {
+                    push_unique_warning(warnings, WARN_APPROVAL_ENTRY_INVALID);
+                    approvals.corrupt_targets.insert(target);
+                }
+            }
+            return approvals;
         }
         Err(()) => {
             push_unique_warning(warnings, WARN_APPROVAL_LEDGER_INVALID);

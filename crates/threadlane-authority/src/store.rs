@@ -1,23 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
+use rusqlite::{params, types::ValueRef, Connection};
 use serde::{Deserialize, Serialize};
 use threadlane::{WorkerProfileConfig, WorkerSpecTemplate, WorkersConfig};
 use threadlane_core::Binding;
+use threadlane_plans::indexed_ledger::{self, LedgerError, LedgerFile};
 use threadlane_plans::{compile_plan_revision, PlanStore};
 use threadlane_registry::{RegistryStore, ToolAdapter};
 use threadlane_workers::{
     ensure_platform_supported, ensure_private_dir, open_private_lock_file,
-    validate_absolute_no_symlink_components, validate_preexisting_private_file,
-    DependencyInputPolicy, WorkerFilePermissions, WorkerProvider, DEPENDENCIES_MANIFEST_SUBDIR,
-    MANIFESTS_SUBDIR,
+    validate_absolute_no_symlink_components, DependencyInputPolicy, WorkerFilePermissions,
+    WorkerProvider, DEPENDENCIES_MANIFEST_SUBDIR, MANIFESTS_SUBDIR,
 };
-use uuid::Uuid;
 
 use crate::error::AuthorityError;
 use crate::types::{
@@ -39,6 +39,20 @@ use crate::validation::{
     validate_work_area_for_materialization, validate_worker_task_static,
     validate_write_scope_entry_at_base_commit, verify_approval_record_integrity,
 };
+
+const APPLICATION_ID: u32 = u32::from_be_bytes(*b"TLAU");
+// Covers the field limits of 64 approved tasks, including worst-case JSON escaping.
+const MAX_ROW_BYTES: usize = 64 * 1024 * 1024;
+const APPROVAL_SCHEMA: &str = "
+    CREATE TABLE approvals (
+        storage_order INTEGER PRIMARY KEY,
+        approval_id TEXT NOT NULL UNIQUE,
+        subject_digest TEXT NOT NULL UNIQUE,
+        binding_id TEXT NOT NULL,
+        payload BLOB NOT NULL
+    ) STRICT;
+    CREATE INDEX approvals_by_binding ON approvals (binding_id, storage_order);
+";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,7 +170,12 @@ impl AuthorityStore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let _file_lock = store.acquire_exclusive_lock()?;
-            let _ = store.read_ledger_locked()?;
+            if let AuthorityLedger::Indexed(conn) = store.read_ledger_locked(true)? {
+                conn.prepare(
+                    "SELECT approval_id, subject_digest, binding_id, payload FROM approvals",
+                )
+                .map_err(|err| map_ledger_error(&store.approvals_path, err.into()))?;
+            }
         }
 
         Ok(store)
@@ -495,7 +514,7 @@ impl AuthorityStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _file_lock = self.acquire_exclusive_lock()?;
-        let mut ledger = self.read_ledger_locked()?;
+        let ledger = self.read_ledger_locked(true)?;
 
         let record = self.build_validated_approval_record(
             request,
@@ -525,9 +544,11 @@ impl AuthorityStore {
             }
         }
 
-        if let Some(existing) = ledger.approvals.iter().find(|entry| {
-            entry.approval_id == record.approval_id || entry.subject_digest == record.subject_digest
-        }) {
+        let existing = ledger.records(
+            &self.approvals_path,
+            ApprovalSelection::Identity(&record.approval_id, &record.subject_digest),
+        )?;
+        if let Some(existing) = existing.first() {
             if existing.approval_id != record.approval_id
                 || existing.subject_digest != record.subject_digest
             {
@@ -542,17 +563,8 @@ impl AuthorityStore {
             return Ok(existing.to_summary());
         }
 
-        if ledger.approvals.len() >= MAX_APPROVALS_IN_STORE {
-            return Err(AuthorityError::validation(
-                "approvals",
-                format!("authority store cannot exceed {MAX_APPROVALS_IN_STORE} approvals"),
-            ));
-        }
-
         let summary = record.to_summary();
-        ledger.approvals.push(record);
-        self.write_ledger_locked(&ledger)?;
-
+        ledger.insert(&self.approvals_path, record)?;
         Ok(summary)
     }
 
@@ -567,12 +579,10 @@ impl AuthorityStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _file_lock = self.acquire_exclusive_lock()?;
-        let ledger = self.read_ledger_locked()?;
-
-        ledger
-            .approvals
+        self.read_ledger_locked(false)?
+            .records(&self.approvals_path, ApprovalSelection::Id(approval_id))?
             .into_iter()
-            .find(|record| record.approval_id == approval_id)
+            .next()
             .ok_or_else(|| AuthorityError::ApprovalNotFound {
                 approval_id: approval_id.to_string(),
             })
@@ -581,15 +591,26 @@ impl AuthorityStore {
     /// Reads and validates all [`ApprovalRecord`] entries from an existing private (`0700`)
     /// authority directory without creating the directory or acquiring/creating `authority.lock`.
     ///
-    /// Shares the exact private-file, symlink, inode, permission (`0600`), byte-size bound,
-    /// schema-version, uniqueness, and [`verify_approval_record_integrity`] checks used by
-    /// [`Self::open`] and [`Self::get_for_operator`].
+    /// Shares the private-file, per-record bounds, schema, identity and digest checks used by
+    /// [`Self::get_for_operator`].
     pub fn read_snapshot_readonly_at(
         dir: impl AsRef<Path>,
     ) -> Result<Vec<ApprovalRecord>, AuthorityError> {
         let dir_path = validate_existing_private_authority_dir(dir.as_ref())?;
         let approvals_path = dir_path.join(APPROVALS_FILE_NAME);
-        Ok(read_ledger_from_path(&approvals_path)?.approvals)
+        AuthorityLedger::open(&approvals_path, false)?
+            .records(&approvals_path, ApprovalSelection::All)
+    }
+
+    /// Reads a binding's approval records without creating or acquiring `authority.lock`.
+    pub fn read_binding_readonly_at(
+        dir: impl AsRef<Path>,
+        binding_id: &str,
+    ) -> Result<Vec<ApprovalRecord>, AuthorityError> {
+        validate_identifier("binding_id", binding_id)?;
+        let dir_path = validate_existing_private_authority_dir(dir.as_ref())?;
+        let path = dir_path.join(APPROVALS_FILE_NAME);
+        AuthorityLedger::open(&path, false)?.records(&path, ApprovalSelection::Binding(binding_id))
     }
 
     /// Reads and validates a single private [`ApprovalRecord`] by `approval_id` from an existing
@@ -600,10 +621,12 @@ impl AuthorityStore {
         approval_id: &str,
     ) -> Result<ApprovalRecord, AuthorityError> {
         validate_identifier("approval_id", approval_id)?;
-        let approvals = Self::read_snapshot_readonly_at(dir)?;
-        approvals
+        let dir_path = validate_existing_private_authority_dir(dir.as_ref())?;
+        let approvals_path = dir_path.join(APPROVALS_FILE_NAME);
+        AuthorityLedger::open(&approvals_path, false)?
+            .records(&approvals_path, ApprovalSelection::Id(approval_id))?
             .into_iter()
-            .find(|record| record.approval_id == approval_id)
+            .next()
             .ok_or_else(|| AuthorityError::ApprovalNotFound {
                 approval_id: approval_id.to_string(),
             })
@@ -636,14 +659,10 @@ impl AuthorityStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _file_lock = self.acquire_exclusive_lock()?;
-        let ledger = self.read_ledger_locked()?;
-
-        Ok(ledger
-            .approvals
-            .iter()
-            .filter(|record| record.binding_id == binding_id)
-            .map(ApprovalRecord::to_summary)
-            .collect())
+        let approvals = self
+            .read_ledger_locked(false)?
+            .records(&self.approvals_path, ApprovalSelection::Binding(binding_id))?;
+        Ok(approvals.iter().map(ApprovalRecord::to_summary).collect())
     }
 
     /// Materializes a persisted approval by `approval_id` for a specific runtime `session_binding`
@@ -1316,77 +1335,177 @@ impl AuthorityStore {
         Ok(ExclusiveLockGuard { file: lock_file })
     }
 
-    fn read_ledger_locked(&self) -> Result<PersistedAuthorityLedger, AuthorityError> {
-        let _ = validate_existing_private_authority_dir(&self.dir)?;
-        read_ledger_from_path(&self.approvals_path)
+    fn read_ledger_locked(&self, writable: bool) -> Result<AuthorityLedger, AuthorityError> {
+        validate_existing_private_authority_dir(&self.dir)?;
+        AuthorityLedger::open(&self.approvals_path, writable)
+    }
+}
+
+enum AuthorityLedger {
+    Legacy(PersistedAuthorityLedger),
+    Indexed(Connection),
+}
+
+#[derive(Clone, Copy)]
+enum ApprovalSelection<'a> {
+    All,
+    Binding(&'a str),
+    Id(&'a str),
+    Identity(&'a str, &'a str),
+}
+
+impl AuthorityLedger {
+    fn open(path: &Path, writable: bool) -> Result<Self, AuthorityError> {
+        match LedgerFile::open(path).map_err(|err| map_ledger_error(path, err))? {
+            LedgerFile::Missing => Ok(Self::Legacy(PersistedAuthorityLedger::default())),
+            LedgerFile::Legacy(file) => Ok(Self::Legacy(read_legacy(file, path)?)),
+            LedgerFile::Indexed => indexed_ledger::open_index(path, APPLICATION_ID, writable)
+                .map(Self::Indexed)
+                .map_err(|err| map_ledger_error(path, err)),
+        }
     }
 
-    fn write_ledger_locked(&self, ledger: &PersistedAuthorityLedger) -> Result<(), AuthorityError> {
-        validate_preexisting_private_file(&self.approvals_path, "authority store ledger file")
-            .map_err(|err| AuthorityError::SecurityViolation {
-                path: self.approvals_path.display().to_string(),
-                reason: err.to_string(),
-            })?;
-
-        let serialized = serde_json::to_vec_pretty(ledger).map_err(|err| {
-            AuthorityError::validation("approvals", format!("failed to serialize ledger: {err}"))
-        })?;
-        if serialized.len() > MAX_AUTHORITY_STORE_BYTES {
-            return Err(AuthorityError::validation(
-                "approvals",
-                format!(
-                    "serialized authority ledger ({} bytes) exceeds maximum of {MAX_AUTHORITY_STORE_BYTES} bytes",
-                    serialized.len()
-                ),
-            ));
-        }
-
-        let temp_name = format!(
-            ".{APPROVALS_FILE_NAME}.tmp.{}.{}",
-            std::process::id(),
-            Uuid::new_v4()
+    fn records(
+        &self,
+        path: &Path,
+        selection: ApprovalSelection<'_>,
+    ) -> Result<Vec<ApprovalRecord>, AuthorityError> {
+        let conn = match self {
+            Self::Legacy(ledger) => {
+                return Ok(ledger
+                    .approvals
+                    .iter()
+                    .filter(|record| match selection {
+                        ApprovalSelection::All => true,
+                        ApprovalSelection::Binding(id) => record.binding_id == id,
+                        ApprovalSelection::Id(id) => record.approval_id == id,
+                        ApprovalSelection::Identity(id, digest) => {
+                            record.approval_id == id || record.subject_digest == digest
+                        }
+                    })
+                    .cloned()
+                    .collect());
+            }
+            Self::Indexed(conn) => conn,
+        };
+        let clause = match selection {
+            ApprovalSelection::All => "",
+            ApprovalSelection::Binding(_) => "WHERE binding_id = ?2",
+            ApprovalSelection::Id(_) => "WHERE approval_id = ?2",
+            ApprovalSelection::Identity(_, _) => "WHERE approval_id = ?2 OR subject_digest = ?3",
+        };
+        let query = format!(
+            "SELECT approval_id, subject_digest, binding_id,
+                    CASE WHEN length(payload) <= ?1 THEN payload END
+             FROM approvals {clause} ORDER BY storage_order"
         );
-        let temp_path = self.dir.join(temp_name);
-        let _ = validate_absolute_no_symlink_components(&temp_path, "temporary authority ledger")
-            .map_err(|err| AuthorityError::SecurityViolation {
-            path: temp_path.display().to_string(),
-            reason: err.to_string(),
-        })?;
-
-        let write_result = (|| -> Result<(), AuthorityError> {
-            #[cfg(unix)]
-            let mut temp_file = {
-                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                let f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temp_path)?;
-                f.set_permissions(fs::Permissions::from_mode(0o600))?;
-                f
-            };
-
-            #[cfg(not(unix))]
-            let mut temp_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)?;
-
-            temp_file.write_all(&serialized)?;
-            temp_file.sync_all()?;
-            drop(temp_file);
-
-            fs::rename(&temp_path, &self.approvals_path)?;
-            let dir_file = File::open(&self.dir)?;
-            dir_file.sync_all()?;
-            Ok(())
-        })();
-
-        if write_result.is_err() {
-            let _ = fs::remove_file(&temp_path);
+        let sql_err = |err: rusqlite::Error| map_ledger_error(path, err.into());
+        let mut stmt = conn.prepare(&query).map_err(sql_err)?;
+        let max_bytes = MAX_ROW_BYTES as i64;
+        let mut rows = match selection {
+            ApprovalSelection::All => stmt.query(params![max_bytes]),
+            ApprovalSelection::Binding(id) | ApprovalSelection::Id(id) => {
+                stmt.query(params![max_bytes, id])
+            }
+            ApprovalSelection::Identity(id, digest) => stmt.query(params![max_bytes, id, digest]),
         }
+        .map_err(sql_err)?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_err)? {
+            let id: String = row.get(0).map_err(sql_err)?;
+            let digest: String = row.get(1).map_err(sql_err)?;
+            let binding_id: String = row.get(2).map_err(sql_err)?;
+            let ValueRef::Blob(payload) = row.get_ref(3).map_err(sql_err)? else {
+                return Err(map_ledger_error(
+                    path,
+                    LedgerError::Format("invalid or oversized indexed approval record".into()),
+                ));
+            };
+            let record: ApprovalRecord = serde_json::from_slice(payload).map_err(|err| {
+                map_ledger_error(
+                    path,
+                    LedgerError::Format(format!("invalid indexed approval: {err}")),
+                )
+            })?;
+            if (
+                record.approval_id.as_str(),
+                record.subject_digest.as_str(),
+                record.binding_id.as_str(),
+            ) != (id.as_str(), digest.as_str(), binding_id.as_str())
+            {
+                return Err(map_ledger_error(
+                    path,
+                    LedgerError::Format("indexed approval record key mismatch".into()),
+                ));
+            }
+            verify_approval_record_integrity(&record, path)?;
+            records.push(record);
+        }
+        Ok(records)
+    }
 
-        write_result
+    fn insert(self, path: &Path, record: ApprovalRecord) -> Result<(), AuthorityError> {
+        let storage_result = match self {
+            Self::Legacy(mut ledger) => {
+                ledger.approvals.push(record);
+                let serialized = serde_json::to_vec_pretty(&ledger).map_err(|err| {
+                    AuthorityError::validation(
+                        "approvals",
+                        format!("failed to serialize ledger: {err}"),
+                    )
+                })?;
+                if serialized.len() <= MAX_AUTHORITY_STORE_BYTES
+                    && ledger.approvals.len() <= MAX_APPROVALS_IN_STORE
+                {
+                    indexed_ledger::write_legacy(path, &serialized)
+                } else {
+                    let empty = serde_json::to_vec(&PersistedAuthorityLedger::default())
+                        .map_err(|err| AuthorityError::validation("approvals", err.to_string()))?;
+                    indexed_ledger::migrate(path, APPLICATION_ID, APPROVAL_SCHEMA, &empty, |tx| {
+                        for entry in &ledger.approvals {
+                            insert_indexed_approval(tx, entry)?;
+                        }
+                        Ok(())
+                    })
+                }
+            }
+            Self::Indexed(conn) => insert_indexed_approval(&conn, &record),
+        };
+        storage_result.map_err(|err| map_ledger_error(path, err))
+    }
+}
+
+fn insert_indexed_approval(conn: &Connection, record: &ApprovalRecord) -> Result<(), LedgerError> {
+    let payload = serde_json::to_vec(record).map_err(|err| LedgerError::Format(err.to_string()))?;
+    if payload.len() > MAX_ROW_BYTES {
+        return Err(LedgerError::Format(
+            "serialized approval record exceeds row limit".into(),
+        ));
+    }
+    conn.execute(
+        "INSERT INTO approvals (approval_id, subject_digest, binding_id, payload)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            record.approval_id,
+            record.subject_digest,
+            record.binding_id,
+            payload
+        ],
+    )?;
+    Ok(())
+}
+
+fn map_ledger_error(path: &Path, err: LedgerError) -> AuthorityError {
+    match err {
+        LedgerError::Io(err) => AuthorityError::from(err),
+        LedgerError::Security(reason) => AuthorityError::SecurityViolation {
+            path: path.display().to_string(),
+            reason,
+        },
+        other => AuthorityError::CorruptStore {
+            path: path.display().to_string(),
+            reason: other.to_string(),
+        },
     }
 }
 
@@ -1629,79 +1748,19 @@ fn validate_existing_private_authority_dir(dir: &Path) -> Result<PathBuf, Author
     Ok(clean)
 }
 
-fn read_ledger_from_path(
+fn read_legacy(
+    file: File,
     approvals_path: &Path,
 ) -> Result<PersistedAuthorityLedger, AuthorityError> {
-    let _ = validate_absolute_no_symlink_components(approvals_path, "authority store ledger file")
-        .map_err(|err| AuthorityError::SecurityViolation {
-            path: approvals_path.display().to_string(),
-            reason: err.to_string(),
-        })?;
-
-    let symlink_meta = match fs::symlink_metadata(approvals_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PersistedAuthorityLedger::default());
-        }
-        Err(err) => {
-            return Err(AuthorityError::Io {
-                operation: "symlink_metadata".to_string(),
-                reason: err.to_string(),
-            });
-        }
-    };
-
-    validate_preexisting_private_file(approvals_path, "authority store ledger file").map_err(
-        |err| AuthorityError::SecurityViolation {
-            path: approvals_path.display().to_string(),
-            reason: err.to_string(),
-        },
-    )?;
-
-    if symlink_meta.len() > MAX_AUTHORITY_STORE_BYTES as u64 {
+    let open_meta = file.metadata()?;
+    if open_meta.len() > MAX_AUTHORITY_STORE_BYTES as u64 {
         return Err(AuthorityError::CorruptStore {
             path: approvals_path.display().to_string(),
             reason: format!(
                 "authority ledger file size ({} bytes) exceeds maximum of {MAX_AUTHORITY_STORE_BYTES} bytes",
-                symlink_meta.len()
+                open_meta.len()
             ),
         });
-    }
-
-    let file = File::open(approvals_path).map_err(|err| AuthorityError::Io {
-        operation: "open_ledger".to_string(),
-        reason: err.to_string(),
-    })?;
-    let open_meta = file.metadata().map_err(|err| AuthorityError::Io {
-        operation: "ledger_metadata".to_string(),
-        reason: err.to_string(),
-    })?;
-    if !open_meta.file_type().is_file() {
-        return Err(AuthorityError::SecurityViolation {
-            path: approvals_path.display().to_string(),
-            reason: "authority ledger is not a regular file".to_string(),
-        });
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if symlink_meta.dev() != open_meta.dev() || symlink_meta.ino() != open_meta.ino() {
-            return Err(AuthorityError::SecurityViolation {
-                path: approvals_path.display().to_string(),
-                reason: "authority ledger inode changed during open".to_string(),
-            });
-        }
-        let mode = open_meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(AuthorityError::SecurityViolation {
-                path: approvals_path.display().to_string(),
-                reason: format!(
-                    "authority ledger has non-private permissions {:04o} (expected 0600)",
-                    mode
-                ),
-            });
-        }
     }
 
     let mut bytes = Vec::with_capacity(

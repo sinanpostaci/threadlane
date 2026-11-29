@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
+use rusqlite::{params, types::ValueRef, Connection};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::error::PlanError;
+use crate::indexed_ledger::{self, LedgerError, LedgerFile};
 use crate::types::{DeliveryReceipt, PlanChange, PlanRevision, PlanStatus};
 use crate::validation::{
     validate_identifier, validate_js_safe_revision, validate_plan_revision, validate_plan_tasks,
@@ -19,6 +20,31 @@ use crate::validation::{
 
 const LEDGER_FILENAME: &str = "plans.json";
 const LOCK_FILENAME: &str = "plans.lock";
+const APPLICATION_ID: u32 = u32::from_be_bytes(*b"TLPL");
+// Covers the field limits of 64 tasks, including worst-case JSON escaping.
+const MAX_ROW_BYTES: usize = 64 * 1024 * 1024;
+const PLAN_COLUMNS: &str =
+    "plan_id, binding_id, revision, CASE WHEN length(payload) <= ?1 THEN payload END";
+const PLAN_SCHEMA: &str = "
+    CREATE TABLE plan_revisions (
+        plan_id TEXT NOT NULL,
+        binding_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+        payload BLOB NOT NULL,
+        PRIMARY KEY (plan_id, revision)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX plans_by_binding ON plan_revisions (binding_id, plan_id, revision);
+";
+
+impl From<LedgerError> for PlanError {
+    fn from(err: LedgerError) -> Self {
+        match err {
+            LedgerError::Io(err) => Self::from(err),
+            LedgerError::Security(reason) => Self::SecurityViolation(reason),
+            other => Self::CorruptStore(other.to_string()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedPlanLedger {
@@ -78,7 +104,20 @@ impl PlanStore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let _file_lock = store.acquire_exclusive_lock()?;
-            let _ = store.read_ledger_locked()?;
+            match LedgerFile::open(&store.ledger_path)? {
+                LedgerFile::Missing => {}
+                LedgerFile::Legacy(file) => {
+                    read_legacy(file, &store.ledger_path)?;
+                }
+                LedgerFile::Indexed => {
+                    let conn =
+                        indexed_ledger::open_index(&store.ledger_path, APPLICATION_ID, true)?;
+                    conn.prepare(
+                        "SELECT plan_id, binding_id, revision, payload FROM plan_revisions",
+                    )
+                    .map_err(LedgerError::from)?;
+                }
+            }
         }
 
         Ok(store)
@@ -97,53 +136,46 @@ impl PlanStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _file_lock = self.acquire_exclusive_lock()?;
-        let ledger = self.read_ledger_locked()?;
-        Ok(ledger.revisions)
+        read_revisions(&self.ledger_path, PlanSelection::All)
     }
 
-    /// Reads a complete validated ledger snapshot without creating or acquiring `plans.lock`.
-    ///
-    /// The private directory must already exist. This route reuses the bounded
-    /// ledger parser and all structural, symlink and permission checks. Writers
-    /// atomically replace `plans.json`, so an open file yields either complete
-    /// committed snapshot; this read grants no mutation or execution authority.
+    /// Reads a complete validated snapshot without creating or acquiring `plans.lock`.
     pub fn read_snapshot_readonly_at(
         dir: impl AsRef<Path>,
     ) -> Result<Vec<PlanRevision>, PlanError> {
-        ensure_platform_supported()?;
-        let dir = resolve_clean_path(dir.as_ref(), "plan store directory")?;
-        let meta = fs::symlink_metadata(&dir)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(PlanError::SecurityViolation(
-                "plan store directory must be a non-symlink directory".to_string(),
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err(PlanError::SecurityViolation(
-                    "plan store directory must have private 0700 permissions".to_string(),
-                ));
-            }
-        }
-        let store = Self {
-            ledger_path: dir.join(LEDGER_FILENAME),
-            lock_path: dir.join(LOCK_FILENAME),
-            dir,
-            in_process_lock: Mutex::new(()),
-        };
-        Ok(store.read_ledger_locked()?.revisions)
+        let path = readonly_ledger_path(dir.as_ref())?;
+        read_revisions(&path, PlanSelection::All)
+    }
+
+    /// Reads a binding's plan histories without creating or acquiring `plans.lock`.
+    pub fn read_binding_readonly_at(
+        dir: impl AsRef<Path>,
+        binding_id: &str,
+    ) -> Result<Vec<PlanRevision>, PlanError> {
+        validate_identifier("binding_id", binding_id)?;
+        let path = readonly_ledger_path(dir.as_ref())?;
+        read_revisions(&path, PlanSelection::Binding(binding_id))
+    }
+
+    /// Reads a plan's history without creating or acquiring `plans.lock`.
+    pub fn read_plan_readonly_at(
+        dir: impl AsRef<Path>,
+        plan_id: &str,
+    ) -> Result<Vec<PlanRevision>, PlanError> {
+        validate_identifier("plan_id", plan_id)?;
+        let path = readonly_ledger_path(dir.as_ref())?;
+        read_revisions(&path, PlanSelection::Plan(plan_id))
     }
 
     /// Returns all revisions for `plan_id` in ascending revision order (`1..=current_revision`).
     pub fn plan_revisions(&self, plan_id: &str) -> Result<Vec<PlanRevision>, PlanError> {
         validate_identifier("plan_id", plan_id)?;
-        let all = self.snapshot()?;
-        Ok(all
-            .into_iter()
-            .filter(|rev| rev.plan_id == plan_id)
-            .collect())
+        let _in_proc = self
+            .in_process_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _file_lock = self.acquire_exclusive_lock()?;
+        read_revisions(&self.ledger_path, PlanSelection::Plan(plan_id))
     }
 
     /// Returns the latest (`current`) [`PlanRevision`] for `plan_id`, or `None` if `plan_id`
@@ -225,10 +257,56 @@ impl PlanStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _file_lock = self.acquire_exclusive_lock()?;
-        let mut ledger = self.read_ledger_locked()?;
-
+        let plan_id = validate_identifier("plan_id", change.plan_id())?;
+        let mut ledger = match LedgerFile::open(&self.ledger_path)? {
+            LedgerFile::Legacy(file) => read_legacy(file, &self.ledger_path)?,
+            LedgerFile::Missing => PersistedPlanLedger::default(),
+            LedgerFile::Indexed => {
+                return self.change_indexed_locked(&plan_id, expected_revision, change, now_ms);
+            }
+        };
         let updated = apply_change_to_ledger(&mut ledger, expected_revision, change, now_ms)?;
-        self.write_ledger_locked(&ledger)?;
+        let serialized = serde_json::to_vec_pretty(&ledger)?;
+        if serialized.len() <= MAX_PLAN_STORE_BYTES
+            && distinct_plan_count(&ledger.revisions) <= MAX_PLANS_IN_STORE
+        {
+            indexed_ledger::write_legacy(&self.ledger_path, &serialized)?;
+        } else {
+            let empty = serde_json::to_vec(&PersistedPlanLedger::default())?;
+            indexed_ledger::migrate(
+                &self.ledger_path,
+                APPLICATION_ID,
+                PLAN_SCHEMA,
+                &empty,
+                |tx| {
+                    for revision in &ledger.revisions {
+                        write_indexed_revision(tx, revision)?;
+                    }
+                    Ok::<_, PlanError>(())
+                },
+            )?;
+        }
+        Ok(updated)
+    }
+
+    fn change_indexed_locked(
+        &self,
+        plan_id: &str,
+        expected_revision: u64,
+        change: PlanChange,
+        now_ms: i64,
+    ) -> Result<PlanRevision, PlanError> {
+        let mut conn = indexed_ledger::open_index(&self.ledger_path, APPLICATION_ID, true)?;
+        let tx = conn.transaction().map_err(LedgerError::from)?;
+        let mut ledger = read_indexed(&tx, PlanSelection::Plan(plan_id))?;
+        let previous_statuses: Vec<_> = ledger.revisions.iter().map(|r| r.status).collect();
+        let updated = apply_change_to_ledger(&mut ledger, expected_revision, change, now_ms)?;
+        for (idx, revision) in ledger.revisions.iter().enumerate() {
+            if previous_statuses.get(idx) != Some(&revision.status) {
+                write_indexed_revision(&tx, revision)?;
+            }
+        }
+        tx.commit().map_err(LedgerError::from)?;
         Ok(updated)
     }
 
@@ -243,108 +321,170 @@ impl PlanStore {
         })?;
         Ok(ExclusiveLockGuard { file })
     }
+}
 
-    fn read_ledger_locked(&self) -> Result<PersistedPlanLedger, PlanError> {
-        validate_preexisting_private_file(&self.ledger_path, "plan store ledger file")?;
+fn readonly_ledger_path(dir: &Path) -> Result<PathBuf, PlanError> {
+    ensure_platform_supported()?;
+    let dir = resolve_clean_path(dir, "plan store directory")?;
+    let meta = fs::symlink_metadata(&dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(PlanError::SecurityViolation(
+            "plan store directory must be a non-symlink directory".to_string(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(PlanError::SecurityViolation(
+                "plan store directory must have private 0700 permissions".to_string(),
+            ));
+        }
+    }
+    Ok(dir.join(LEDGER_FILENAME))
+}
 
-        let file = match File::open(&self.ledger_path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(PersistedPlanLedger::default());
-            }
-            Err(err) => return Err(PlanError::Io(err.to_string())),
+#[derive(Clone, Copy)]
+enum PlanSelection<'a> {
+    All,
+    Binding(&'a str),
+    Plan(&'a str),
+}
+
+fn read_revisions(
+    path: &Path,
+    selection: PlanSelection<'_>,
+) -> Result<Vec<PlanRevision>, PlanError> {
+    match LedgerFile::open(path)? {
+        LedgerFile::Missing => Ok(Vec::new()),
+        LedgerFile::Legacy(file) => {
+            let ledger = read_legacy(file, path)?;
+            Ok(ledger
+                .revisions
+                .into_iter()
+                .filter(|rev| match selection {
+                    PlanSelection::All => true,
+                    PlanSelection::Binding(id) => rev.binding_id == id,
+                    PlanSelection::Plan(id) => rev.plan_id == id,
+                })
+                .collect())
+        }
+        LedgerFile::Indexed => {
+            let conn = indexed_ledger::open_index(path, APPLICATION_ID, false)?;
+            Ok(read_indexed(&conn, selection)?.revisions)
+        }
+    }
+}
+
+fn read_legacy(file: File, path: &Path) -> Result<PersistedPlanLedger, PlanError> {
+    let mut buf = Vec::new();
+    file.take(MAX_PLAN_STORE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_PLAN_STORE_BYTES {
+        return Err(PlanError::SecurityViolation(format!(
+            "plan store ledger `{}` exceeded maximum read bound of {MAX_PLAN_STORE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mut ledger: PersistedPlanLedger = serde_json::from_slice(&buf).map_err(|err| {
+        PlanError::CorruptStore(format!("invalid JSON in `{LEDGER_FILENAME}`: {err}"))
+    })?;
+    if ledger.schema_version != PLAN_STORE_SCHEMA_VERSION {
+        return Err(PlanError::CorruptStore(format!(
+            "unsupported plan ledger schema version {} (expected {PLAN_STORE_SCHEMA_VERSION})",
+            ledger.schema_version,
+        )));
+    }
+    validate_and_normalize_ledger(&mut ledger)?;
+    let count = distinct_plan_count(&ledger.revisions);
+    if count > MAX_PLANS_IN_STORE {
+        return Err(PlanError::CorruptStore(format!(
+            "persisted plan count ({count}) exceeds limit of {MAX_PLANS_IN_STORE}",
+        )));
+    }
+    Ok(ledger)
+}
+
+fn distinct_plan_count(ordered: &[PlanRevision]) -> usize {
+    usize::from(!ordered.is_empty())
+        + ordered
+            .windows(2)
+            .filter(|pair| pair[0].plan_id != pair[1].plan_id)
+            .count()
+}
+
+fn read_indexed(
+    conn: &Connection,
+    selection: PlanSelection<'_>,
+) -> Result<PersistedPlanLedger, PlanError> {
+    let (clause, key) = match selection {
+        PlanSelection::All => ("", None),
+        // Read complete histories for the binding's plan IDs, so a malformed revision
+        // claiming a different binding can't be hidden by the index filter.
+        PlanSelection::Binding(id) => (
+            "WHERE plan_id IN (SELECT plan_id FROM plan_revisions WHERE binding_id = ?2)",
+            Some(id),
+        ),
+        PlanSelection::Plan(id) => ("WHERE plan_id = ?2", Some(id)),
+    };
+    let query =
+        format!("SELECT {PLAN_COLUMNS} FROM plan_revisions {clause} ORDER BY plan_id, revision");
+    let mut stmt = conn.prepare(&query).map_err(LedgerError::from)?;
+    let mut rows = match key {
+        Some(id) => stmt.query(params![MAX_ROW_BYTES as i64, id]),
+        None => stmt.query(params![MAX_ROW_BYTES as i64]),
+    }
+    .map_err(LedgerError::from)?;
+    let mut ledger = PersistedPlanLedger::default();
+    while let Some(row) = rows.next().map_err(LedgerError::from)? {
+        let plan_id: String = row.get(0).map_err(LedgerError::from)?;
+        let binding_id: String = row.get(1).map_err(LedgerError::from)?;
+        let revision: u64 = row.get(2).map_err(LedgerError::from)?;
+        let ValueRef::Blob(payload) = row.get_ref(3).map_err(LedgerError::from)? else {
+            return Err(PlanError::CorruptStore(
+                "invalid or oversized indexed plan revision".into(),
+            ));
         };
-
-        let meta = fs::symlink_metadata(&self.ledger_path)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(PlanError::SecurityViolation(format!(
-                "plan store ledger `{}` must be a regular non-symlink file",
-                self.ledger_path.display()
-            )));
-        }
-        if meta.len() > MAX_PLAN_STORE_BYTES as u64 {
-            return Err(PlanError::SecurityViolation(format!(
-                "plan store ledger `{}` size ({} bytes) exceeds maximum of {MAX_PLAN_STORE_BYTES} bytes",
-                self.ledger_path.display(),
-                meta.len()
-            )));
-        }
-
-        let mut buf = Vec::new();
-        file.take(MAX_PLAN_STORE_BYTES as u64 + 1)
-            .read_to_end(&mut buf)?;
-        if buf.len() > MAX_PLAN_STORE_BYTES {
-            return Err(PlanError::SecurityViolation(format!(
-                "plan store ledger `{}` exceeded maximum read bound of {MAX_PLAN_STORE_BYTES} bytes",
-                self.ledger_path.display()
-            )));
-        }
-
-        let mut ledger: PersistedPlanLedger = serde_json::from_slice(&buf).map_err(|err| {
-            PlanError::CorruptStore(format!("invalid JSON in `{LEDGER_FILENAME}`: {err}"))
+        let decoded: PlanRevision = serde_json::from_slice(payload).map_err(|err| {
+            PlanError::CorruptStore(format!("invalid indexed plan revision: {err}"))
         })?;
-
-        validate_and_normalize_ledger(&mut ledger)?;
-        Ok(ledger)
-    }
-
-    fn write_ledger_locked(&self, ledger: &PersistedPlanLedger) -> Result<(), PlanError> {
-        validate_preexisting_private_file(&self.ledger_path, "plan store ledger file")?;
-
-        let serialized = serde_json::to_vec_pretty(ledger)?;
-        if serialized.len() > MAX_PLAN_STORE_BYTES {
-            return Err(PlanError::Validation {
-                field: "plans".to_string(),
-                reason: format!(
-                    "serialized plan ledger ({} bytes) exceeds maximum of {MAX_PLAN_STORE_BYTES} bytes",
-                    serialized.len()
-                ),
-            });
+        if (
+            decoded.plan_id.as_str(),
+            decoded.binding_id.as_str(),
+            decoded.revision,
+        ) != (plan_id.as_str(), binding_id.as_str(), revision)
+        {
+            return Err(PlanError::CorruptStore(
+                "indexed plan revision key mismatch".into(),
+            ));
         }
-
-        let temp_name = format!(
-            ".{LEDGER_FILENAME}.tmp.{}.{}",
-            std::process::id(),
-            Uuid::new_v4()
-        );
-        let temp_path = self.dir.join(temp_name);
-        let _ = validate_absolute_no_symlink_components(&temp_path, "temporary plan ledger file")?;
-
-        let write_result = (|| -> Result<(), PlanError> {
-            #[cfg(unix)]
-            let mut temp_file = {
-                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                let f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temp_path)?;
-                f.set_permissions(fs::Permissions::from_mode(0o600))?;
-                f
-            };
-
-            #[cfg(not(unix))]
-            let mut temp_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)?;
-
-            temp_file.write_all(&serialized)?;
-            temp_file.sync_all()?;
-            drop(temp_file);
-
-            fs::rename(&temp_path, &self.ledger_path)?;
-            let dir_file = File::open(&self.dir)?;
-            dir_file.sync_all()?;
-            Ok(())
-        })();
-
-        if write_result.is_err() {
-            let _ = fs::remove_file(&temp_path);
-        }
-
-        write_result
+        ledger.revisions.push(decoded);
     }
+    validate_and_normalize_ledger(&mut ledger)?;
+    Ok(ledger)
+}
+
+fn write_indexed_revision(conn: &Connection, revision: &PlanRevision) -> Result<(), PlanError> {
+    let payload = serde_json::to_vec(revision)?;
+    if payload.len() > MAX_ROW_BYTES {
+        return Err(PlanError::validation(
+            "revision",
+            "serialized plan revision exceeds row limit",
+        ));
+    }
+    conn.execute(
+        "INSERT INTO plan_revisions (plan_id, binding_id, revision, payload)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (plan_id, revision) DO UPDATE SET payload = excluded.payload",
+        params![
+            revision.plan_id,
+            revision.binding_id,
+            revision.revision,
+            payload
+        ],
+    )
+    .map_err(LedgerError::from)?;
+    Ok(())
 }
 
 fn apply_change_to_ledger(
@@ -370,9 +510,7 @@ fn apply_change_to_ledger(
             validate_plan_tasks(&plan_id, &tasks)?;
 
             let mut existing_indices = Vec::new();
-            let mut distinct_plans = std::collections::BTreeSet::new();
             for (idx, rev) in ledger.revisions.iter().enumerate() {
-                distinct_plans.insert(rev.plan_id.as_str());
                 if rev.plan_id == plan_id {
                     existing_indices.push(idx);
                 }
@@ -391,12 +529,6 @@ fn apply_change_to_ledger(
                 });
             }
 
-            if existing_indices.is_empty() && distinct_plans.len() >= MAX_PLANS_IN_STORE {
-                return Err(PlanError::validation(
-                    "plan_id",
-                    format!("plan store cannot exceed {MAX_PLANS_IN_STORE} distinct plans"),
-                ));
-            }
             if existing_indices.len() >= MAX_REVISIONS_PER_PLAN {
                 return Err(PlanError::validation(
                     "revision",
@@ -573,13 +705,6 @@ fn transition_existing_revision(
 }
 
 fn validate_and_normalize_ledger(ledger: &mut PersistedPlanLedger) -> Result<(), PlanError> {
-    if ledger.schema_version != PLAN_STORE_SCHEMA_VERSION {
-        return Err(PlanError::CorruptStore(format!(
-            "unsupported plan ledger schema version {} (expected {})",
-            ledger.schema_version, PLAN_STORE_SCHEMA_VERSION
-        )));
-    }
-
     ledger
         .revisions
         .sort_by(|a, b| a.plan_id.cmp(&b.plan_id).then(a.revision.cmp(&b.revision)));
@@ -593,13 +718,6 @@ fn validate_and_normalize_ledger(ledger: &mut PersistedPlanLedger) -> Result<(),
             ))
         })?;
         by_plan.entry(rev.plan_id.as_str()).or_default().push(rev);
-    }
-
-    if by_plan.len() > MAX_PLANS_IN_STORE {
-        return Err(PlanError::CorruptStore(format!(
-            "persisted plan count ({}) exceeds limit of {MAX_PLANS_IN_STORE}",
-            by_plan.len()
-        )));
     }
 
     for (plan_id, revs) in by_plan {

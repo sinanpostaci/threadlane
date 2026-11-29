@@ -390,6 +390,155 @@ mod tests {
         }
     }
 
+    fn authority_capacity_request(
+        fixture: &TestFixture,
+        binding: usize,
+        task_count: usize,
+        instruction_bytes: usize,
+    ) -> OperatorApprovalRequest {
+        let binding_id = format!("binding-{binding}");
+        let plan_id = format!("authority-capacity-{binding}");
+        let registry_revision = fixture.registry.snapshot().unwrap().revision;
+        let tasks: Vec<_> = (0..task_count)
+            .map(|idx| PlanTask {
+                id: format!("task-{idx}"),
+                title: "Capacity fixture".into(),
+                instruction: "a".repeat(instruction_bytes),
+                role: WorkflowRole::Coder,
+                difficulty: Difficulty::Hard,
+                depends_on: Vec::new(),
+                allowed_write_paths: vec!["src/lib.rs".into()],
+            })
+            .collect();
+        let approved_task_ids = tasks.iter().map(|task| task.id.clone()).collect();
+        let (plan_revision, plan_digest) =
+            save_and_publish_plan(fixture, &plan_id, &binding_id, registry_revision, tasks);
+        OperatorApprovalRequest {
+            binding_id,
+            thread_uuid: format!("550e8400-e29b-41d4-a716-{binding:012}"),
+            plan_id,
+            plan_revision,
+            expected_registry_revision: registry_revision,
+            expected_plan_digest: plan_digest,
+            repository_path: fixture.repo_dir.clone(),
+            base_commit: fixture.base_commit.clone(),
+            approved_task_ids,
+            approved_write_paths: vec!["src/lib.rs".to_string()],
+            max_parallel: 1,
+            budgets: ExecutionBudgets::default(),
+        }
+    }
+
+    #[test]
+    fn indexed_approval_count_migration_preserves_original_authority_and_replay() {
+        let fixture = setup_fixture();
+        let requests: Vec<_> = (0..10)
+            .map(|binding| authority_capacity_request(&fixture, binding, 1, 32))
+            .collect();
+        let authority = &fixture.authority;
+        let first = authority.approve_at(requests[0].clone(), 10).unwrap();
+        let original_record = authority.get_for_operator(&first.approval_id).unwrap();
+        let db_path = authority.dir().join("approvals.sqlite3");
+        let mut collected = vec![first.clone()];
+        for idx in 1..300 {
+            let mut request = requests[idx % requests.len()].clone();
+            request.budgets.timeout_ms += idx as u64;
+            let expected_time = 10 + idx as i64;
+            collected.push(authority.approve_at(request, expected_time).unwrap());
+            if idx == 255 {
+                assert!(
+                    !db_path.exists(),
+                    "256 small records must still be in the legacy format"
+                );
+            }
+        }
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let reopened = AuthorityStore::open(
+            authority.dir(),
+            Arc::clone(&fixture.registry),
+            Arc::clone(&fixture.plans),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.list_for_binding("binding-0").unwrap(),
+            collected.iter().step_by(10).cloned().collect::<Vec<_>>(),
+        );
+        assert_eq!(reopened.snapshot_readonly().unwrap().len(), 300);
+        assert_eq!(
+            reopened.get_for_operator(&first.approval_id).unwrap(),
+            original_record
+        );
+        let original_bytes = fs::read(&db_path).unwrap();
+        assert_eq!(
+            reopened.approve_at(requests[0].clone(), 1234).unwrap(),
+            first
+        );
+        assert_eq!(fs::read(&db_path).unwrap(), original_bytes);
+        let old_parser = serde_json::from_slice::<serde_json::Value>(
+            &fs::read(authority.approvals_path()).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(old_parser["schema_version"], AUTHORITY_SCHEMA_VERSION);
+        assert!(old_parser.get("approvals").is_none());
+
+        fs::remove_file(authority.lock_path()).unwrap();
+        assert_eq!(
+            AuthorityStore::read_binding_readonly_at(authority.dir(), "binding-0")
+                .unwrap()
+                .len(),
+            30,
+        );
+        assert_eq!(
+            AuthorityStore::get_for_operator_readonly_at(authority.dir(), &first.approval_id)
+                .unwrap(),
+            original_record,
+        );
+        assert_eq!(fs::read(&db_path).unwrap(), original_bytes);
+        assert_eq!(fs::read_dir(authority.dir()).unwrap().count(), 2);
+
+        fs::remove_file(authority.approvals_path()).unwrap();
+        assert!(matches!(
+            reopened.get_for_operator_readonly(&first.approval_id),
+            Err(AuthorityError::CorruptStore { .. })
+        ));
+        assert!(matches!(
+            reopened.approve_at(requests[0].clone(), 1234),
+            Err(AuthorityError::CorruptStore { .. })
+        ));
+        assert!(!authority.approvals_path().exists());
+        assert_eq!(fs::read(&db_path).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn authority_migrates_at_byte_limit_before_count_limit() {
+        let fixture = setup_fixture();
+        let request = authority_capacity_request(&fixture, 0, 16, 4000);
+        let db_path = fixture.authority.dir().join("approvals.sqlite3");
+        let mut total_record_bytes = 0;
+        let mut summaries = Vec::new();
+        for offset in 0..20_u64 {
+            let mut request = request.clone();
+            request.budgets.timeout_ms += offset;
+            let summary = fixture
+                .authority
+                .approve_at(request, offset as i64)
+                .unwrap();
+            let record = fixture
+                .authority
+                .get_for_operator(&summary.approval_id)
+                .unwrap();
+            total_record_bytes += serde_json::to_vec(&record).unwrap().len();
+            summaries.push(summary);
+        }
+        assert!(total_record_bytes > MAX_AUTHORITY_STORE_BYTES);
+        assert!(db_path.exists());
+        let listed = fixture.authority.list_for_binding("binding-0").unwrap();
+        assert_eq!(listed, summaries);
+    }
+
     #[test]
     fn store_open_permissions_idempotency_reopen_and_corruption_preservation() {
         let fixture = setup_fixture();
