@@ -17,7 +17,7 @@ use std::time::Instant;
 use threadlane_authority::validation::{
     validate_canonical_thread_uuid, validate_identifier, validate_sha256_hex,
 };
-use threadlane_authority::{ApprovalRecord, AuthorityError, AuthorityStore};
+use threadlane_authority::{ApprovalRecord, ApprovedTaskRecord, AuthorityError, AuthorityStore};
 use threadlane_host::{ApprovedHostClient, HostError, TaskStateSnapshot};
 use threadlane_workflow::ToolAdapter;
 
@@ -204,6 +204,50 @@ fn block_from_receipt(
 const HOST_NOT_READY_TIMEOUT_MESSAGE: &str =
     "Approved host session is not running or has not reached authenticated ready state.";
 
+/// Request-bound admission for a verified external root Worker.
+#[derive(Clone)]
+pub(crate) struct ExternalDispatchAdmission {
+    plans_dir: PathBuf,
+    binding_id: String,
+    owner: String,
+    approval_id: String,
+    task_id: String,
+}
+
+impl ExternalDispatchAdmission {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_opencode(
+        plans_dir: &Path,
+        scope: &threadlane::external_clients::VerifiedOpenCodeScope,
+        approval_id: &str,
+        task_id: &str,
+    ) -> Self {
+        Self {
+            plans_dir: plans_dir.to_owned(),
+            binding_id: scope.binding_id().to_owned(),
+            owner: scope.authority_owner().to_owned(),
+            approval_id: approval_id.to_owned(),
+            task_id: task_id.to_owned(),
+        }
+    }
+
+    pub(crate) fn matches(
+        &self,
+        plans_dir: &Path,
+        binding_id: &str,
+        owner: &str,
+        approval_id: &str,
+        task_id: &str,
+    ) -> bool {
+        threadlane_core::client_conversations::is_external_execution_owner(owner)
+            && self.plans_dir == plans_dir
+            && self.binding_id == binding_id
+            && self.owner == owner
+            && self.approval_id == approval_id
+            && self.task_id == task_id
+    }
+}
+
 tokio::task_local! {
     static ACTIVE_DISPATCH_GUARD: (PathBuf, String);
 }
@@ -285,7 +329,7 @@ where
         task_id,
         expected_subject_digest,
         admission_deadline,
-        false,
+        None,
         op,
     )
     .await
@@ -294,9 +338,7 @@ where
 #[cfg(target_os = "linux")]
 pub(crate) async fn with_guarded_external_dispatch_until<T, F, Fut>(
     authority: &Arc<AuthorityStore>,
-    scope: &threadlane::external_clients::VerifiedOpenCodeScope,
-    approval_id: &str,
-    task_id: &str,
+    admission: &ExternalDispatchAdmission,
     admission_deadline: Option<Instant>,
     op: F,
 ) -> Result<T, GuardedDispatchError>
@@ -306,13 +348,13 @@ where
 {
     guarded_dispatch_until(
         authority,
-        scope.binding_id(),
-        scope.authority_owner(),
-        approval_id,
-        task_id,
+        &admission.binding_id,
+        &admission.owner,
+        &admission.approval_id,
+        &admission.task_id,
         None,
         admission_deadline,
-        true,
+        Some(admission),
         op,
     )
     .await
@@ -327,7 +369,7 @@ async fn guarded_dispatch_until<T, F, Fut>(
     task_id: &str,
     expected_subject_digest: Option<&str>,
     admission_deadline: Option<Instant>,
-    external_client: bool,
+    external_admission: Option<&ExternalDispatchAdmission>,
     op: F,
 ) -> Result<T, GuardedDispatchError>
 where
@@ -391,21 +433,20 @@ where
         ));
     };
 
-    let external_codex_worker = external_client
-        && threadlane_core::client_conversations::is_external_execution_owner(&checked_thread_uuid);
-    if task.provider.is_none()
-        || task.profile_id.is_none()
-        || task.command_key.is_none()
-        || (task.adapter == ToolAdapter::CodexCli
-            && !(external_codex_worker && task.is_frozen_headless_worker()))
-    {
-        return Err(GuardedDispatchError::pre_effect(
-            "native_route_required",
-            "Task targets a manual native route and cannot be dispatched as a background worker.",
-        ));
-    }
-
     let plans_dir = authority.plans().dir().to_path_buf();
+    ensure_worker_dispatch_route(
+        task,
+        external_admission.filter(|admission| {
+            admission.matches(
+                &plans_dir,
+                &checked_binding_id,
+                &checked_thread_uuid,
+                &checked_approval_id,
+                &checked_task_id,
+            )
+        }),
+    )?;
+
     let already_guarded = ACTIVE_DISPATCH_GUARD
         .try_with(|(active_dir, active_binding)| {
             active_dir == &plans_dir && active_binding == &checked_binding_id
@@ -468,6 +509,24 @@ where
             })
             .await
     }
+}
+
+fn ensure_worker_dispatch_route(
+    task: &ApprovedTaskRecord,
+    matching_admission: Option<&ExternalDispatchAdmission>,
+) -> Result<(), GuardedDispatchError> {
+    if task.provider.is_none()
+        || task.profile_id.is_none()
+        || task.command_key.is_none()
+        || (task.adapter == ToolAdapter::CodexCli
+            && !(matching_admission.is_some() && task.is_frozen_headless_worker()))
+    {
+        return Err(GuardedDispatchError::pre_effect(
+            "native_route_required",
+            "Task targets a manual native route and cannot be dispatched as a background worker.",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_no_external_resolution_dispatch_block(
@@ -549,6 +608,36 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(), GuardedDispatchError>>,
 {
+    dispatch_approved_task_with_admission(
+        authority,
+        client,
+        binding_id,
+        thread_uuid,
+        approval_id,
+        task_id,
+        expected_subject_digest,
+        None,
+        pre_dispatch,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_approved_task_with_admission<F, Fut>(
+    authority: &Arc<AuthorityStore>,
+    client: &ApprovedHostClient,
+    binding_id: &str,
+    thread_uuid: &str,
+    approval_id: &str,
+    task_id: &str,
+    expected_subject_digest: Option<&str>,
+    external_admission: Option<&ExternalDispatchAdmission>,
+    pre_dispatch: F,
+) -> Result<TaskStateSnapshot, GuardedDispatchError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), GuardedDispatchError>>,
+{
     if client.control_binding_id() != binding_id || client.native_thread_uuid() != thread_uuid {
         return Err(GuardedDispatchError::pre_effect(
             "scope_mismatch",
@@ -556,13 +645,15 @@ where
         ));
     }
 
-    with_guarded_native_dispatch(
+    guarded_dispatch_until(
         authority,
         binding_id,
         thread_uuid,
         approval_id,
         task_id,
         expected_subject_digest,
+        None,
+        external_admission,
         || async move {
             pre_dispatch().await?;
             client
@@ -786,6 +877,102 @@ mod tests {
         ExternalResolutionProjectRef, ExternalResolutionReceipt, ExternalResolutionScope,
         ExternalResolutionTarget,
     };
+
+    #[test]
+    fn external_admission_is_exact_and_keeps_the_unadmitted_codex_route_native() {
+        use threadlane_workers::{WorkerFilePermissions, WorkerProvider};
+        use threadlane_workflow::{Difficulty, WorkflowRole};
+
+        let owner = "746c6578-1111-8222-8333-444444444444";
+        let plans_dir = Path::new("/private/plans");
+        let approval_id = "apr_open_code";
+        let binding = "bnd_owned_by_chat_a";
+        let task_id = "task-a";
+        let admission = ExternalDispatchAdmission {
+            plans_dir: plans_dir.to_path_buf(),
+            binding_id: binding.to_owned(),
+            owner: owner.to_owned(),
+            approval_id: approval_id.to_owned(),
+            task_id: task_id.to_owned(),
+        };
+        let task = ApprovedTaskRecord {
+            task_id: task_id.to_owned(),
+            title: "Exact file".to_owned(),
+            instruction: "Write STATUS.txt".to_owned(),
+            instruction_digest: "a".repeat(64),
+            role: WorkflowRole::Coder,
+            difficulty: Difficulty::Hard,
+            tool_id: "codex".to_owned(),
+            adapter: ToolAdapter::CodexCli,
+            provider: Some(WorkerProvider::CodexCli),
+            canonical_executable: Some(PathBuf::from("/fixture/bin/codex")),
+            model_id: "sol".to_owned(),
+            model_arg: "gpt-6.2-sol".to_owned(),
+            base_model: "gpt-6.2-sol".to_owned(),
+            effort: Some("xhigh".to_owned()),
+            cli_model_arg: Some("gpt-6.2-sol".to_owned()),
+            standalone: Some(false),
+            file_permissions: Some(WorkerFilePermissions::TaskFiles),
+            depends_on: vec![],
+            allowed_write_paths: vec!["STATUS.txt".to_owned()],
+            required_changed_paths: Some(vec!["STATUS.txt".to_owned()]),
+            task_digest: "b".repeat(64),
+            profile_id: Some("profile-a".to_owned()),
+            command_key: Some("command-a".to_owned()),
+        };
+        assert!(task.is_frozen_headless_worker());
+        assert!(matches!(
+            ensure_worker_dispatch_route(&task, None),
+            Err(GuardedDispatchError::PreEffect {
+                code: "native_route_required",
+                ..
+            })
+        ));
+        for (
+            candidate_dir,
+            candidate_binding,
+            candidate_owner,
+            candidate_approval,
+            candidate_task,
+        ) in [
+            (
+                Path::new("/other/plans"),
+                binding,
+                owner,
+                approval_id,
+                task_id,
+            ),
+            (plans_dir, "bnd_chat_b", owner, approval_id, task_id),
+            (
+                plans_dir,
+                binding,
+                "746c6578-1111-8222-8333-444444444445",
+                approval_id,
+                task_id,
+            ),
+            (plans_dir, binding, owner, "apr_other", task_id),
+            (plans_dir, binding, owner, approval_id, "task-b"),
+        ] {
+            let checked = Some(&admission).filter(|value| {
+                value.matches(
+                    candidate_dir,
+                    candidate_binding,
+                    candidate_owner,
+                    candidate_approval,
+                    candidate_task,
+                )
+            });
+            assert!(ensure_worker_dispatch_route(&task, checked).is_err());
+        }
+        let exact = Some(&admission)
+            .filter(|value| value.matches(plans_dir, binding, owner, approval_id, task_id));
+        assert!(ensure_worker_dispatch_route(&task, exact).is_ok());
+        let manual = ApprovedTaskRecord {
+            provider: None,
+            ..task
+        };
+        assert!(ensure_worker_dispatch_route(&manual, exact).is_err());
+    }
 
     fn receipt(
         request_key: &str,

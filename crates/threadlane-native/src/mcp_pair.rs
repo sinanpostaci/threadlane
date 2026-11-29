@@ -3824,6 +3824,7 @@ impl PairedMcpServer {
                             }
                             Ok(())
                         },
+                        None,
                     )
                     .await)
                 },
@@ -6935,6 +6936,7 @@ impl PairedMcpServer {
                                 Ok(())
                             },
                             post_dispatch_recheck,
+                            None,
                         )
                         .await
                         .map_err(|error| {

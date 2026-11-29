@@ -794,6 +794,7 @@ impl WorkerBacklogService {
         blocking_recheck: B,
         verify_on_task: V,
         post_dispatch_recheck: R,
+        external_admission: Option<&crate::dispatch_guard::ExternalDispatchAdmission>,
     ) -> Result<WorkerBacklogStartOutcome, WorkerBacklogError>
     where
         T: Send + 'static,
@@ -863,6 +864,7 @@ impl WorkerBacklogService {
             blocking_recheck,
             verify_on_task,
             post_dispatch_recheck,
+            external_admission,
         )
         .await
     }
@@ -1600,6 +1602,7 @@ impl WorkerBacklogService {
         blocking_recheck: B,
         verify_on_task: V,
         post_dispatch_recheck: R,
+        external_admission: Option<&crate::dispatch_guard::ExternalDispatchAdmission>,
     ) -> Result<WorkerBacklogStartOutcome, WorkerBacklogError>
     where
         T: Send + 'static,
@@ -1713,6 +1716,7 @@ impl WorkerBacklogService {
             startup_deadline,
             blocking_recheck,
             verify_on_task,
+            external_admission,
         )
         .await;
         if let Err(result) = start_result {

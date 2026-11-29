@@ -2,7 +2,9 @@ use threadlane_core::client_conversations::{
     external_execution_owner, is_external_execution_owner, AntigravityHookEvent,
     AntigravityObservation, OpenCodeConversationKey,
 };
-use threadlane_core::{BacklogItemKind, Command, Core, NewBacklogItem, WakeupStatus};
+use threadlane_core::{
+    BacklogItemKind, Command, Core, NewBacklogItem, WakeupStatus, WorkerBacklogAuthority,
+};
 
 const CODEX: &str = "11111111-2222-4333-8444-555555555555";
 const AGY: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -254,4 +256,71 @@ fn external_receipt_owner_is_redacted_from_native_observer_bindings_and_wakeups(
     assert_eq!(observation.bindings[0].thread_uuid, CODEX);
     assert_eq!(observation.wakeups.len(), 1);
     assert_eq!(observation.wakeups[0].thread_uuid, CODEX);
+}
+
+#[test]
+fn an_external_binding_reserves_one_original_worker_across_replays() {
+    let mut core = Core::open(":memory:").unwrap();
+    let a = core
+        .enroll_opencode_conversation(&key('a', "ses_A"))
+        .unwrap();
+    let b = core
+        .enroll_opencode_conversation(&key('a', "ses_B"))
+        .unwrap();
+    let item = core
+        .create_backlog_item(
+            &a,
+            "create",
+            NewBacklogItem {
+                title: "Exact external task".into(),
+                acceptance_condition: "STATUS.txt contains the expected bytes".into(),
+                delivery_description: "One changed file".into(),
+                kind: BacklogItemKind::Worker,
+            },
+            100,
+        )
+        .unwrap();
+    let authority = WorkerBacklogAuthority {
+        approval_id: format!("apr_{}", "a".repeat(32)),
+        subject_digest: "b".repeat(64),
+        task_id: "task-one".into(),
+        task_digest: "c".repeat(64),
+    };
+    assert!(core
+        .reserve_worker_backlog_execution_operator_attested(
+            &b,
+            "guarded-start",
+            &item.item_id,
+            item.revision,
+            authority.clone(),
+            101,
+        )
+        .is_err());
+    let original = core
+        .reserve_worker_backlog_execution_operator_attested(
+            &a,
+            "guarded-start",
+            &item.item_id,
+            item.revision,
+            authority.clone(),
+            102,
+        )
+        .unwrap();
+    let replay = core
+        .reserve_worker_backlog_execution_operator_attested(
+            &a,
+            "guarded-start",
+            &item.item_id,
+            item.revision,
+            authority,
+            103,
+        )
+        .unwrap();
+    assert_eq!(replay, original);
+    assert_eq!(
+        core.get_backlog_item(&a, &item.item_id)
+            .unwrap()
+            .current_execution_ref,
+        Some(original.execution_ref)
+    );
 }

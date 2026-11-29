@@ -1336,7 +1336,7 @@ fn validate_task_and_scope_before_launch(
     trusted_thread_uuid: &str,
     approval_id: &str,
     task_id: &str,
-    external_client: bool,
+    external_admission: Option<&crate::dispatch_guard::ExternalDispatchAdmission>,
 ) -> Result<(ApprovalRecord, PathBuf), HostError> {
     validate_approval_id(approval_id)?;
     validate_identifier("task_id", task_id)?;
@@ -1380,8 +1380,15 @@ fn validate_task_and_scope_before_launch(
             task_id: task_id.to_string(),
         })?;
 
-    let external_codex_worker = external_client
-        && threadlane_core::client_conversations::is_external_execution_owner(trusted_thread_uuid);
+    let external_codex_worker = external_admission.is_some_and(|admission| {
+        admission.matches(
+            authority.plans().dir(),
+            trusted_binding_id,
+            trusted_thread_uuid,
+            approval_id,
+            task_id,
+        )
+    });
     if task.provider.is_none()
         || task.profile_id.is_none()
         || task.command_key.is_none()
@@ -2149,6 +2156,7 @@ where
         None,
         recheck_enrollment,
         |()| Ok(()),
+        None,
     )
     .await
 }
@@ -2180,6 +2188,7 @@ where
         None,
         recheck_enrollment,
         |()| Ok(()),
+        None,
     )
     .await
 }
@@ -2206,6 +2215,7 @@ pub(crate) async fn execute_start_approved_task_with_launcher_until<T, B, V>(
     startup_deadline: Option<Instant>,
     blocking_recheck: B,
     verify_on_task: V,
+    external_admission: Option<&crate::dispatch_guard::ExternalDispatchAdmission>,
 ) -> Result<CallToolResult, CallToolResult>
 where
     T: Send + 'static,
@@ -2219,6 +2229,7 @@ where
             trusted_binding_id,
             trusted_thread_uuid,
             params,
+            external_admission,
         )
         .await;
     };
@@ -2246,7 +2257,7 @@ where
         let t_id = trusted_thread_uuid.clone();
         let a_id = params.approval_id.clone();
         let task_id = params.task_id.clone();
-        let external_client = launcher.external_client;
+        let launch_admission = external_admission.cloned();
         run_within_startup_deadline(startup_deadline, &params.approval_id, None, async move {
             tokio::task::spawn_blocking(move || {
                 validate_task_and_scope_before_launch(
@@ -2256,7 +2267,7 @@ where
                     &t_id,
                     &a_id,
                     &task_id,
-                    external_client,
+                    launch_admission.as_ref(),
                 )
             })
             .await
@@ -2718,6 +2729,7 @@ where
         trusted_binding_id,
         trusted_thread_uuid,
         params,
+        external_admission,
     )
     .await
 }

@@ -1149,6 +1149,7 @@ pub(crate) async fn execute_start_approved_task(
     trusted_binding_id: String,
     trusted_thread_uuid: String,
     params: StartApprovedTaskParams,
+    external_admission: Option<&crate::dispatch_guard::ExternalDispatchAdmission>,
 ) -> Result<CallToolResult, CallToolResult> {
     const TOOL: &str = "start_approved_task";
 
@@ -1161,7 +1162,7 @@ pub(crate) async fn execute_start_approved_task(
     )
     .await?;
 
-    let snapshot = crate::dispatch_guard::dispatch_approved_task_guarded(
+    let snapshot = crate::dispatch_guard::dispatch_approved_task_with_admission(
         &authority,
         &client,
         &trusted_binding_id,
@@ -1169,6 +1170,7 @@ pub(crate) async fn execute_start_approved_task(
         &params.approval_id,
         &params.task_id,
         None,
+        external_admission,
         || async { Ok(()) },
     )
     .await

@@ -27,7 +27,9 @@ use crate::backlog_worker::{
     WorkerBacklogCompleteParams, WorkerBacklogError, WorkerBacklogRejectParams,
     WorkerBacklogResultParams, WorkerBacklogService, WorkerBacklogStartParams,
 };
-use crate::dispatch_guard::{with_guarded_external_dispatch_until, GuardedDispatchError};
+use crate::dispatch_guard::{
+    with_guarded_external_dispatch_until, ExternalDispatchAdmission, GuardedDispatchError,
+};
 use crate::fs_safety::{read_private_file_bounded, write_private_file_atomic};
 use crate::host_launcher::{
     ApprovedHostLauncher, ApprovedHostLauncherPolicy, ManagedHostNoticeRequest,
@@ -359,16 +361,16 @@ impl WorkerMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let scope = self.scope(&context).await?;
         let record = self.authority(&scope, &params.approval_id)?;
-        let task_id = params.task_id.clone();
-        let deadline = Some(Instant::now() + self.launcher.policy().startup_timeout());
-        let recheck = self.recheck();
-        let outcome = with_guarded_external_dispatch_until(
-            &self.authority,
+        let admission = ExternalDispatchAdmission::from_opencode(
+            self.authority.plans().dir(),
             &scope,
             &record.approval_id,
-            &task_id,
-            deadline,
-            || async {
+            &params.task_id,
+        );
+        let deadline = Some(Instant::now() + self.launcher.policy().startup_timeout());
+        let recheck = self.recheck();
+        let outcome =
+            with_guarded_external_dispatch_until(&self.authority, &admission, deadline, || async {
                 self.service
                     .start(
                         scope.binding_id(),
@@ -385,20 +387,20 @@ impl WorkerMcp {
                         },
                         |()| Ok(()),
                         self.recheck(),
+                        Some(&admission),
                     )
                     .await
                     .map_err(|error| {
                         GuardedDispatchError::pre_effect(error.code(), error.message())
                     })
-            },
-        )
-        .await
-        .map_err(|err| match err {
-            GuardedDispatchError::PreEffect { code, message } => {
-                ErrorData::internal_error(message, Some(json!({"code": code})))
-            }
-            GuardedDispatchError::Host(err) => host_error(err),
-        })?;
+            })
+            .await
+            .map_err(|err| match err {
+                GuardedDispatchError::PreEffect { code, message } => {
+                    ErrorData::internal_error(message, Some(json!({"code": code})))
+                }
+                GuardedDispatchError::Host(err) => host_error(err),
+            })?;
         output(&scope, outcome)
     }
 
