@@ -5032,6 +5032,21 @@ impl PairedMcpServer {
                         "ACK response did not match the actual page; retain the original receipt.",
                     ));
                 }
+                if page
+                    .batch
+                    .events
+                    .iter()
+                    .any(|event| event.kind == threadlane_core::EventKind::WorkerCompleted)
+                {
+                    if let Some(at_ms) = ack.ack.acknowledged_at_ms {
+                        store.observe_timing(
+                            &scope,
+                            &receipt.execution_ref,
+                            ordinary_review::Stage::AckCommitted,
+                            at_ms,
+                        );
+                    }
+                }
                 ordinary_review::commit_notice_page(&mut receipt, &page);
                 store
                     .store_notice(binding, &params.approval_id, &receipt)

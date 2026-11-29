@@ -4,6 +4,7 @@ import type { WorkspaceChatIdentity } from './app-contract.ts';
 import type { ChatWorkExecutionSummaryView } from './message-scroll.ts';
 
 type Milestones = {
+  terminal_ack_at_ms?: number | null;
   ack_verified_at_ms: number | null;
   evidence_ready_at_ms: number | null;
   reported_test_finished_at_ms?: number | null;
@@ -46,14 +47,15 @@ export function WorkerReviewProgress({ chat, execution, scope, snapshotAt }: {
   }, [open, refresh, source_id, binding_id, thread_uuid, canonical_project_scope,
     itemId, executionRef, approvalId, taskId]);
 
+  const ackTime = timing?.terminal_ack_at_ms ?? timing?.ack_verified_at_ms;
   return (
     <details className="tl-cw-review-progress" onToggle={event => setOpen(event.currentTarget.open)}>
       <summary>{statusKey === 'checking' ? 'Coworker · Check delivery' : 'Review timings'}</summary>
       {open && <dl>
         <dt>Worker finished</dt><dd>{clockTime(execution.finishedAtMs)}</dd>
-        <dt>Terminal ACK verified</dt><dd>{clockTime(timing?.ack_verified_at_ms, execution.finishedAtMs)}</dd>
-        <dt>Delivery evidence ready</dt><dd>{clockTime(timing?.evidence_ready_at_ms, timing?.ack_verified_at_ms)}</dd>
-        <dt>Test finished (Coworker report)</dt><dd>{clockTime(timing?.reported_test_finished_at_ms, timing?.ack_verified_at_ms)}</dd>
+        <dt>{timing?.terminal_ack_at_ms ? 'Terminal ACK recorded' : 'Terminal ACK verified'}</dt><dd>{clockTime(ackTime, execution.finishedAtMs)}</dd>
+        <dt>Delivery evidence ready</dt><dd>{clockTime(timing?.evidence_ready_at_ms, ackTime)}</dd>
+        <dt>Test finished (Coworker report)</dt><dd>{clockTime(timing?.reported_test_finished_at_ms, ackTime)}</dd>
         <dt>Acceptance requested</dt><dd>{clockTime(timing?.decision_requested_at_ms, timing?.reported_test_finished_at_ms)}</dd>
         <dt>Done recorded</dt><dd>{clockTime(execution.completedAtMs, timing?.decision_requested_at_ms)}</dd>
       </dl>}

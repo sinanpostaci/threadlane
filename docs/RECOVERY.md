@@ -113,7 +113,8 @@ In the conversation, expand **Coworker · Check delivery** on the Worker event
 to see its finish, terminal ACK verification, physical delivery evidence,
 reported independent test finish, acceptance request, and durable Done timestamps. After completion the same
 details appear under **Review timings**. Each interval is shown only when both
-adjacent timestamps are available in order. A missing historical observation
+adjacent timestamps are available in order. The terminal batch carries its original durable ACK time when available. An older
+or recovered client can show the later time at which it verified the ACK. A missing historical observation
 appears as **Not recorded**. Native delivery evidence records when the
 hash-checked read became available. A project-specific test run can finish
 later. The optional test timestamp comes from the Coworker and must fall between

@@ -159,7 +159,7 @@ closure verification have their own fixed source budgets. A missing or
 omitted proof remains unverified and does not retire external-resolution
 attention.
 
-Native review timing uses up to four optional private files per execution. Each
+Native review timing uses up to five optional private files per execution. Each
 contains one timestamp in milliseconds (32-byte read cap). The filename binds
 the project, conversation, binding, item, approval, task and execution.
 An expanded desktop row reads only that attempt. Older receipts and their

@@ -1219,6 +1219,8 @@ fn unseen_future_skipped_stale_and_cross_binding_acknowledgements() {
         .expect("stale ack result");
     assert_eq!(stale_ack.acked_seq, 3);
     assert!(!stale_ack.advanced);
+    assert!(ack_1.acknowledged_at_ms.is_some());
+    assert_eq!(stale_ack.acknowledged_at_ms, ack_1.acknowledged_at_ms);
 }
 
 #[test]

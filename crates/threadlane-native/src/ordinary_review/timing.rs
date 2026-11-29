@@ -54,6 +54,7 @@ impl ReviewTimingKey {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Stage {
+    AckCommitted,
     AckVerified,
     EvidenceReady,
     ReportedTest,
@@ -63,6 +64,7 @@ pub(crate) enum Stage {
 impl Stage {
     fn name(self) -> &'static str {
         match self {
+            Self::AckCommitted => "batch-ack",
             Self::AckVerified => "ack",
             Self::EvidenceReady => "evidence",
             Self::ReportedTest => "test",
@@ -74,6 +76,8 @@ impl Stage {
 /// Independently recorded milestones. Old attempts can have no timing markers.
 #[derive(Debug, PartialEq, Eq, Default, Serialize)]
 pub struct ReviewTiming {
+    /// First durable acknowledgement of the exact original terminal batch, when available.
+    pub terminal_ack_at_ms: Option<i64>,
     /// First verified observation of the terminal acknowledgement.
     pub ack_verified_at_ms: Option<i64>,
     /// First ready receipt after native physical verification.
@@ -155,6 +159,7 @@ pub fn read_review_timing(state_dir: &Path, key: &ReviewTimingKey) -> Option<Rev
             .filter(|v| *v > 0 && *v <= 9_007_199_254_740_991)
     };
     let timing = ReviewTiming {
+        terminal_ack_at_ms: read(Stage::AckCommitted),
         ack_verified_at_ms: read(Stage::AckVerified),
         evidence_ready_at_ms: read(Stage::EvidenceReady),
         reported_test_finished_at_ms: read(Stage::ReportedTest),

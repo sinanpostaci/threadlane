@@ -9155,7 +9155,8 @@ async fn ordinary_review_measures_different_delivery_sizes_without_redispatch() 
             .unwrap()
             .completed_at_ms
             .unwrap();
-        let ack = timing.ack_verified_at_ms.unwrap();
+        let ack = timing.terminal_ack_at_ms.unwrap();
+        assert!(ack <= timing.ack_verified_at_ms.unwrap());
         let ready = timing.evidence_ready_at_ms.unwrap();
         assert_eq!(timing.reported_test_finished_at_ms, Some(checked));
         let decision = timing.decision_requested_at_ms.unwrap();

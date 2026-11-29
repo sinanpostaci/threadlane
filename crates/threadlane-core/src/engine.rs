@@ -2352,19 +2352,23 @@ impl Core {
             });
         }
 
-        if event_count == 0 || batch_to_seq <= binding.acked_seq {
-            tx.execute(
-                "UPDATE event_batches
-                 SET acked_at_ms = COALESCE(acked_at_ms, ?1)
-                 WHERE batch_id = ?2",
+        let record_batch_ack = || -> rusqlite::Result<i64> {
+            tx.query_row(
+                "UPDATE event_batches SET acked_at_ms = COALESCE(acked_at_ms, ?1)
+                 WHERE batch_id = ?2 RETURNING acked_at_ms",
                 params![now_ms, batch_id],
-            )?;
+                |row| row.get(0),
+            )
+        };
+        if event_count == 0 || batch_to_seq <= binding.acked_seq {
+            let acknowledged_at_ms = record_batch_ack()?;
             let wakeup = Self::load_wakeup_tx(tx, binding_id)?;
             return Ok(AckResult {
                 binding_id: binding_id.to_string(),
                 batch_id: batch_id.to_string(),
                 acked_seq: binding.acked_seq,
                 advanced: false,
+                acknowledged_at_ms: Some(acknowledged_at_ms),
                 wakeup_status: wakeup.status,
             });
         }
@@ -2385,12 +2389,7 @@ impl Core {
             "UPDATE bindings SET acked_seq = ?1 WHERE binding_id = ?2",
             params![u64_to_i64("acked_seq", new_acked_seq)?, binding_id],
         )?;
-        tx.execute(
-            "UPDATE event_batches
-             SET acked_at_ms = COALESCE(acked_at_ms, ?1)
-             WHERE batch_id = ?2",
-            params![now_ms, batch_id],
-        )?;
+        let acknowledged_at_ms = record_batch_ack()?;
 
         Self::reconcile_wakeup_on_ack_tx(tx, binding_id, new_acked_seq)?;
         let wakeup = Self::load_wakeup_tx(tx, binding_id)?;
@@ -2400,6 +2399,7 @@ impl Core {
             batch_id: batch_id.to_string(),
             acked_seq: new_acked_seq,
             advanced: true,
+            acknowledged_at_ms: Some(acknowledged_at_ms),
             wakeup_status: wakeup.status,
         })
     }

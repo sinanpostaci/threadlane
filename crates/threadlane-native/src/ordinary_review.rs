@@ -1710,6 +1710,7 @@ mod tests {
         assert_eq!(
             read_review_timing(&state, &key).unwrap(),
             ReviewTiming {
+                terminal_ack_at_ms: None,
                 ack_verified_at_ms: Some(100),
                 evidence_ready_at_ms: Some(120),
                 reported_test_finished_at_ms: None,

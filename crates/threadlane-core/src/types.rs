@@ -555,6 +555,10 @@ pub struct AckResult {
     pub acked_seq: u64,
     /// `true` if `acked_seq` advanced, `false` if this was a harmless old/repeated acknowledgement.
     pub advanced: bool,
+    /// Time of the first durable acknowledgement of this exact batch.
+    /// Earlier serialized responses can omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_at_ms: Option<i64>,
     /// Updated wake-up status for the binding after applying acknowledgement coverage rules.
     pub wakeup_status: WakeupStatus,
 }
