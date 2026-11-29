@@ -68,8 +68,8 @@ pub mod progress_watchdog;
 pub mod provider_health;
 /// Typed worker specification, execution budgets, policy allowlists, and exact argv builders.
 pub mod spec;
-#[cfg(unix)]
-mod storage_inventory;
+/// Bounded, read-only observation of local plan and approval stores.
+pub mod storage_inventory;
 /// Incremental NDJSON stream parser, normalized events, and requested-vs-observed evidence checks.
 pub mod stream;
 /// Unix process-group lifecycle supervision and bounded concurrent stream capture.

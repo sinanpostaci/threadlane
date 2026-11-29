@@ -50,6 +50,7 @@ use threadlane_plans::{
 use threadlane_registry::{
     ModelDefinition, RegistryChange, RegistryError, RegistrySnapshot, RegistryStore, ToolAdapter,
 };
+use threadlane_workers::storage_inventory::{inspect_capacity, Store, StoreCapacity};
 
 const SYNTHETIC_DECISION_TASK_SUMMARY: &str =
     "Synthetic desktop verification sample: classify a bounded single-file configuration update with unit test validation.";
@@ -1068,6 +1069,42 @@ async fn desktop_test_decision(
 }
 
 #[tauri::command]
+async fn desktop_store_capacity(
+    control: State<'_, DesktopControlState>,
+) -> Result<DesktopStoreCapacity, AppError> {
+    let plans_dir = control.plans.dir().to_path_buf();
+    let authority_dir = control.authority.dir().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || DesktopStoreCapacity {
+        plans: StoreCapacityRow::inspect(&plans_dir, Store::Plans),
+        approvals: StoreCapacityRow::inspect(&authority_dir, Store::Approvals),
+    })
+    .await
+    .map_err(|_| AppError::internal_join_error())
+}
+
+#[derive(Serialize)]
+struct DesktopStoreCapacity {
+    plans: StoreCapacityRow,
+    approvals: StoreCapacityRow,
+}
+
+#[derive(Serialize)]
+struct StoreCapacityRow {
+    directory: String,
+    #[serde(flatten)]
+    capacity: StoreCapacity,
+}
+
+impl StoreCapacityRow {
+    fn inspect(directory: &Path, store: Store) -> Self {
+        Self {
+            directory: directory.display().to_string(),
+            capacity: inspect_capacity(directory, store),
+        }
+    }
+}
+
+#[tauri::command]
 async fn desktop_plans_snapshot(
     control: State<'_, DesktopControlState>,
 ) -> Result<Vec<PlanRevision>, AppError> {
@@ -1556,6 +1593,7 @@ fn main() -> ExitCode {
             desktop_secret_delete,
             desktop_decision_models,
             desktop_test_decision,
+            desktop_store_capacity,
             desktop_plans_snapshot,
             desktop_plan_change,
             desktop_plan_execution_preview,

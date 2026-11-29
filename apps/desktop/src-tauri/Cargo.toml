@@ -33,6 +33,7 @@ threadlane-host = { path = "../../../crates/threadlane-host" }
 threadlane-native = { path = "../../../crates/threadlane-native" }
 threadlane-plans = { path = "../../../crates/threadlane-plans" }
 threadlane-registry = { path = "../../../crates/threadlane-registry" }
+threadlane-workers = { path = "../../../crates/threadlane-workers" }
 tokio = { version = "1", features = ["process", "time", "sync"] }
 uuid = "1"
 
@@ -41,6 +42,3 @@ gdk = { version = "0.18", features = ["v3_24"] }
 gtk = { version = "0.18", features = ["v3_24"] }
 gtk-layer-shell = { version = "0.8.2", features = ["v0_6"] }
 tray-icon = { version = "0.25.1", default-features = false, features = ["ksni"] }
-
-[dev-dependencies]
-threadlane-workers = { path = "../../../crates/threadlane-workers" }

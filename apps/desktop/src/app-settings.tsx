@@ -57,6 +57,7 @@ import {
 import type { ObservationSource } from './observation/types.ts';
 import type { ProjectDiagnosticRowView } from './pages/projects-model.ts';
 import { formatAppError } from './registry/ipc.ts';
+import { StoreCapacityCard } from './store-capacity.tsx';
 import {
   applyTrayPreferencesLoadError,
   applyTrayPreferencesLoadSuccess,
@@ -762,6 +763,7 @@ export function SettingsPanel({
         </div>
 
         {codexNeedsDirectAccess ? codexIntegrationCard : null}
+        <StoreCapacityCard active={isActive} />
 
         {/* 1. Window close behavior (Tray preferences) */}
         <Card size="2" className="tl-settings-card" aria-label="Window close behavior">

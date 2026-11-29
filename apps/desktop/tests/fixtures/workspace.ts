@@ -15,6 +15,7 @@ import type {
   RegistrySnapshot,
   ToolProbe,
 } from '../../src/registry/types.ts';
+import type { StoreCapacityReport } from '../../src/store-capacity.tsx';
 import type { TrayCloseBehavior, TrayPreferencesResponse } from '../../src/tray-model.ts';
 import type { DesktopSnapshot, ToolStatus } from '../../src/types.ts';
 import {
@@ -4274,6 +4275,7 @@ export interface InstallWorkspaceTauriOptions {
   toolProbeReplies?: Record<string, ToolProbeFixtureReply[]>;
   codexSetup?: CodexSetupReport;
   codexSetupApplyReply?: CodexSetupReport;
+  storeCapacityReports?: StoreCapacityReport[];
   openCodexChatError?: { code: string; message: string } | null;
 }
 
@@ -4353,6 +4355,7 @@ export async function installWorkspaceTauriFixture(
       toolStatus: ToolStatus[];
       codexSetup: CodexSetupReport;
       codexSetupApplyReply?: CodexSetupReport;
+      storeCapacityReports: StoreCapacityReport[];
       openCodexChatError: { code: string; message: string } | null;
       desktopBridge: DesktopSnapshot;
       toolProbeReplies: Record<string, ToolProbeFixtureReply[]>;
@@ -4386,6 +4389,7 @@ export async function installWorkspaceTauriFixture(
       const cloneJson = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
       let currentRegistry: RegistrySnapshot = cloneJson(seed.registrySnapshot);
       const toolProbeReplies = cloneJson(seed.toolProbeReplies);
+      const storeCapacityReports = cloneJson(seed.storeCapacityReports);
 
       const applyRegistryChangeFixture = (safeArgs: Record<string, unknown>): unknown => {
         const expectedRevision = Number(safeArgs.expectedRevision);
@@ -4699,6 +4703,13 @@ export async function installWorkspaceTauriFixture(
               return [];
             case 'desktop_plans_snapshot':
               return [];
+            case 'desktop_store_capacity': {
+              const report = storeCapacityReports.shift();
+              if (!report) {
+                throw { code: 'unsupported_test_command', message: 'No storage capacity fixture.' };
+              }
+              return report;
+            }
             case 'desktop_tray_preferences':
               return cloneJson(currentTrayPrefs);
             case 'desktop_set_tray_preferences': {
@@ -4830,6 +4841,7 @@ export async function installWorkspaceTauriFixture(
       toolStatus,
       codexSetup,
       codexSetupApplyReply: options.codexSetupApplyReply,
+      storeCapacityReports: options.storeCapacityReports ?? [],
       openCodexChatError,
       desktopBridge,
       toolProbeReplies: options.toolProbeReplies ?? {},

@@ -120,6 +120,11 @@ The existing per-plan revision limit, per-record validation, and response
 budgets still apply. Plan revisions, delivery receipts, approval IDs,
 subject digests, and exact approval replay retain their original values.
 
+Before publishing a plan or recording approval, open **Settings → Local store
+capacity** to check the desktop's configured plan and approval directories.
+The read-only check reports a heads-up for each legacy store at 80% of either
+threshold. It runs when Settings opens and when you select **Recheck storage**.
+
 Conversion holds the original cross-process writer lock. It commits and
 syncs a private database before atomically replacing `plans.json` or
 `approvals.json` with a version 2 marker. If conversion stops before the

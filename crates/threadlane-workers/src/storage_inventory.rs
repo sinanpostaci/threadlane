@@ -1,27 +1,95 @@
 //! Size-only observation of local plan and approval stores.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use serde::Serialize;
+#[cfg(unix)]
 use serde_json::Value;
+#[cfg(unix)]
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::io::{ErrorKind, Read};
 
+#[cfg(unix)]
 use crate::{open_existing_private_lock_file, validate_existing_canonical_dir, WorkerError};
 
 // On-disk compatibility bounds for schema 1. Schema 2 names its SQLite companion
 // and has no store-wide plan or approval count or byte threshold.
+#[cfg(unix)]
 const LEGACY_JSON_BYTES: u64 = 1_048_576;
+#[cfg(unix)]
 const LEGACY_RECORDS: usize = 256;
+#[cfg(unix)]
 const SQLITE_MARKER: &[u8] = b"{\"schema_version\":2,\"format\":\"sqlite\"}\n";
 
+/// Selects the marker filenames and record counting rules for one store.
 #[derive(Clone, Copy)]
-pub(crate) enum Store {
+pub enum Store {
+    /// Count distinct plan IDs independently of their revisions.
     Plans,
+    /// Count individual approval records.
     Approvals,
 }
 
+/// Size-only projection for operators. This does not validate ledger records.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "format", rename_all = "snake_case")]
+pub enum StoreCapacity {
+    /// An existing store directory contains no ledger marker or companions.
+    Empty,
+    /// A legacy JSON ledger has bounded, observable usage.
+    LegacyJson {
+        /// Observed JSON byte length.
+        logical_bytes: u64,
+        /// Observed number of plans or approvals.
+        record_count: usize,
+        /// First write exceeding this size converts to indexed storage.
+        conversion_bytes: u64,
+        /// First write exceeding this count converts to indexed storage.
+        conversion_records: usize,
+        /// Either count or bytes is at least 80% of its conversion threshold.
+        nearing_conversion: bool,
+    },
+    /// The indexed marker and its companion filename are present.
+    IndexedSqlite,
+    /// The store layout or file read could not be verified.
+    Unknown,
+}
+
+/// Inspects a configured directory without opening the store as a writer.
+pub fn inspect_capacity(directory: &Path, store: Store) -> StoreCapacity {
+    #[cfg(unix)]
+    {
+        match inspect(directory, store) {
+            Ok(StorageInventory::Empty) => StoreCapacity::Empty,
+            Ok(StorageInventory::IndexedSqlite { .. }) => StoreCapacity::IndexedSqlite,
+            Ok(StorageInventory::LegacyJson {
+                logical_bytes,
+                record_count,
+                conversion_bytes,
+                conversion_records,
+                ..
+            }) => StoreCapacity::LegacyJson {
+                logical_bytes,
+                record_count,
+                conversion_bytes,
+                conversion_records,
+                nearing_conversion: logical_bytes * 5 >= conversion_bytes * 4
+                    || record_count * 5 >= conversion_records * 4,
+            },
+            Ok(StorageInventory::Uncertain { .. }) | Err(_) => StoreCapacity::Unknown,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, store);
+        StoreCapacity::Unknown
+    }
+}
+
+#[cfg(unix)]
 #[derive(Debug, Serialize)]
 #[serde(tag = "format", rename_all = "snake_case")]
 pub(crate) enum StorageInventory {
@@ -44,6 +112,7 @@ pub(crate) enum StorageInventory {
     },
 }
 
+#[cfg(unix)]
 pub(crate) fn inspect(directory: &Path, store: Store) -> Result<StorageInventory, WorkerError> {
     let dir = validate_existing_canonical_dir(directory, "store directory")?;
     let prefix = match store {
@@ -117,6 +186,7 @@ pub(crate) fn inspect(directory: &Path, store: Store) -> Result<StorageInventory
     }
 }
 
+#[cfg(unix)]
 fn legacy_count(value: &Value, store: Store) -> Option<usize> {
     if value.get("schema_version")?.as_u64()? != 1 {
         return None;
@@ -133,10 +203,101 @@ fn legacy_count(value: &Value, store: Store) -> Option<usize> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    fn write_marker(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn capacity_checks_both_thresholds_independently_in_the_selected_stores() {
+        let plans = tempfile::tempdir().unwrap();
+        let approvals = tempfile::tempdir().unwrap();
+        let plans_marker = plans.path().join("plans.json");
+        let approvals_marker = approvals.path().join("approvals.json");
+        for (count, bytes, plans_near, approvals_near) in [
+            (204, 838_860, false, false),
+            (205, 838_860, true, false),
+            (204, 838_861, false, true),
+            (256, 1_048_576, true, true),
+        ] {
+            let revisions: Vec<_> = (0..count)
+                .flat_map(|n| {
+                    (1..=2).map(move |revision| serde_json::json!({"plan_id": format!("p-{n}"), "revision": revision}))
+                })
+                .collect();
+            let plan_json = serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "revisions": revisions,
+            }))
+            .unwrap();
+            let mut approval_json = br#"{"schema_version":1,"approvals":[{}]}"#.to_vec();
+            approval_json.resize(bytes, b' ');
+            write_marker(&plans_marker, &plan_json);
+            write_marker(&approvals_marker, &approval_json);
+
+            for (directory, store, record_count, logical_bytes, nearing_conversion) in [
+                (
+                    plans.path(),
+                    Store::Plans,
+                    count,
+                    plan_json.len(),
+                    plans_near,
+                ),
+                (approvals.path(), Store::Approvals, 1, bytes, approvals_near),
+            ] {
+                assert_eq!(
+                    inspect_capacity(directory, store),
+                    StoreCapacity::LegacyJson {
+                        logical_bytes: logical_bytes as u64,
+                        record_count,
+                        conversion_bytes: LEGACY_JSON_BYTES,
+                        conversion_records: LEGACY_RECORDS,
+                        nearing_conversion,
+                    }
+                );
+                assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+            }
+            assert_eq!(fs::read(&plans_marker).unwrap(), plan_json);
+            assert_eq!(fs::read(&approvals_marker).unwrap(), approval_json);
+        }
+    }
+
+    #[test]
+    fn capacity_distinguishes_verified_empty_unknown_and_indexed_layouts() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("approvals.json");
+        let db = directory.path().join("approvals.sqlite3");
+        let inspect = || inspect_capacity(directory.path(), Store::Approvals);
+        assert_eq!(inspect(), StoreCapacity::Empty);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+        assert_eq!(
+            inspect_capacity(&directory.path().join("missing"), Store::Approvals),
+            StoreCapacity::Unknown
+        );
+        assert!(!directory.path().join("missing").exists());
+
+        fs::create_dir(&marker).unwrap();
+        assert_eq!(inspect(), StoreCapacity::Unknown);
+        fs::remove_dir(&marker).unwrap();
+        write_marker(&marker, br#"{"schema_version":3,"approvals":[]}"#);
+        assert_eq!(inspect(), StoreCapacity::Unknown);
+        write_marker(&marker, br#"{"schema_version":1,"approvals":[]}"#);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(inspect(), StoreCapacity::Unknown);
+        fs::remove_file(&marker).unwrap();
+        write_marker(&marker, SQLITE_MARKER);
+        assert_eq!(inspect(), StoreCapacity::Unknown);
+        fs::write(&db, [0; 4096]).unwrap();
+        assert_eq!(inspect(), StoreCapacity::IndexedSqlite);
+        assert_eq!(fs::read(&marker).unwrap(), SQLITE_MARKER);
+        assert_eq!(fs::read(&db).unwrap(), [0; 4096]);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn legacy_threshold_and_indexed_companions_are_observed_without_changes() {
