@@ -11,14 +11,13 @@ use crate::delivery_inspection::{
     inspect_delivery, inspect_delivery_with_source, DeliveryInspectionRequest,
 };
 use crate::error::Error;
-use crate::mcp::{ThreadlaneMcpServer, OPERATING_GUIDE_MARKDOWN};
+use crate::mcp::{
+    OperatingGuideIdentity, ThreadlaneMcpServer, OPERATING_GUIDE_MARKDOWN,
+    ORDINARY_WORKER_QUICKSTART_MARKDOWN,
+};
 use crate::protocol::ScopedRequest;
 use crate::supervisor::{Supervisor, SupervisorConfig, DEFAULT_TICK_INTERVAL_MS};
 use crate::workers::WorkersConfig;
-
-/// Canonical ordinary Worker quickstart embedded at compile time for offline CLI printing.
-const ORDINARY_WORKER_QUICKSTART_MARKDOWN: &str =
-    include_str!("../../../docs/ORDINARY-WORKER-QUICKSTART.md");
 
 /// Threadlane Milestone 1 local execution supervisor, CLI, and scoped MCP adapter.
 #[derive(Debug, Parser)]
@@ -179,6 +178,10 @@ pub enum Subcommands {
         /// Print the canonical ordinary Worker quickstart instead of the full operating guide.
         #[arg(long = "ordinary-worker")]
         ordinary_worker: bool,
+
+        /// Print the package and embedded guide identity as offline JSON.
+        #[arg(long, conflicts_with = "ordinary_worker")]
+        identity: bool,
     },
 }
 
@@ -374,8 +377,16 @@ pub async fn run_cli(cli: Cli) -> Result<(), Error> {
             println!("{}", render_closure_template_json()?);
             Ok(())
         }
-        Subcommands::Guide { ordinary_worker } => {
-            if ordinary_worker {
+        Subcommands::Guide {
+            ordinary_worker,
+            identity,
+        } => {
+            if identity {
+                println!(
+                    "{}",
+                    serde_json::to_string(&OperatingGuideIdentity::current())?
+                );
+            } else if ordinary_worker {
                 print!("{}", render_ordinary_worker_quickstart());
             } else {
                 print!("{}", render_operating_guide());
@@ -488,7 +499,8 @@ mod tests {
         assert!(matches!(
             parsed.command,
             Subcommands::Guide {
-                ordinary_worker: false
+                ordinary_worker: false,
+                identity: false,
             }
         ));
         assert!(
@@ -512,7 +524,8 @@ mod tests {
         assert!(matches!(
             bare.command,
             Subcommands::Guide {
-                ordinary_worker: false
+                ordinary_worker: false,
+                identity: false,
             }
         ));
 
@@ -521,7 +534,8 @@ mod tests {
         assert!(matches!(
             quickstart.command,
             Subcommands::Guide {
-                ordinary_worker: true
+                ordinary_worker: true,
+                identity: false,
             }
         ));
 
@@ -538,6 +552,27 @@ mod tests {
             Cli::try_parse_from(["threadlane", "guide", "--ordinary-worker=true"]).is_err(),
             "`--ordinary-worker` must stay a bare opt-in flag"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_guide_identity_is_offline_and_distinct_from_markdown_routes() {
+        let parsed = Cli::try_parse_from(["threadlane", "guide", "--identity"])
+            .expect("parse offline identity flag");
+        assert!(matches!(
+            parsed.command,
+            Subcommands::Guide {
+                ordinary_worker: false,
+                identity: true,
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["threadlane", "guide", "--identity", "--ordinary-worker"])
+                .is_err()
+        );
+        let identity = OperatingGuideIdentity::current();
+        assert_eq!(identity.guide_version, OPERATING_GUIDE_VERSION);
+        assert_ne!(identity.guide_sha256, identity.quickstart_sha256);
+        run_cli(parsed).await.expect("offline guide identity");
     }
 
     #[test]

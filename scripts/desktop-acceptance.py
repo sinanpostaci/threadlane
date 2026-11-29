@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -654,13 +655,50 @@ def capture_repo_status_porcelain(repo_root: Path) -> str:
     return proc.stdout
 
 
+def release_source_identity(repo_root: Path) -> dict[str, str]:
+    """Read the clean commit and exact guide bytes shared by both stages."""
+    if capture_repo_status_porcelain(repo_root):
+        raise AcceptanceError("Full desktop acceptance requires a clean Git checkout.")
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
+        env=build_sanitized_git_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    revision = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+        raise AcceptanceError("Full desktop acceptance could not establish a Git revision.")
+    identity = {"source_revision": revision}
+    for key, filename in (
+        ("guide_sha256", "MCP-OPERATING-GUIDE.md"),
+        ("quickstart_sha256", "ORDINARY-WORKER-QUICKSTART.md"),
+    ):
+        try:
+            guide = (repo_root / "docs" / filename).read_bytes()
+        except OSError as exc:
+            raise AcceptanceError(f"Full desktop acceptance could not read {filename}.") from exc
+        identity[key] = hashlib.sha256(guide).hexdigest()
+    return identity
+
+
+def verify_guide_identity(observed: Any, expected: Mapping[str, str], surface: str) -> None:
+    if not isinstance(observed, dict):
+        raise AcceptanceError(f"{surface} did not report its embedded guide identity.")
+    for field, value in expected.items():
+        if observed.get(field) != value:
+            raise AcceptanceError(f"{surface} {field} differs from the checked source.")
+
+
 def pick_ephemeral_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
 
 
-def verify_playwright_json_report(report_path: Path) -> PlaywrightSuiteCounts:
+def verify_playwright_json_report(
+    report_path: Path, expected_source_revision: str | None = None,
+) -> PlaywrightSuiteCounts:
     if not report_path.is_file():
         raise AcceptanceError(
             f"Playwright JSON report was not produced at {report_path}; refusing silent success."
@@ -682,6 +720,7 @@ def verify_playwright_json_report(report_path: Path) -> PlaywrightSuiteCounts:
     passed = 0
     failed = 0
     skipped = 0
+    verified_source_revisions: list[str] = []
 
     def _walk_suite(suite: dict[str, Any]) -> None:
         nonlocal total, passed, failed, skipped
@@ -707,6 +746,13 @@ def verify_playwright_json_report(report_path: Path) -> PlaywrightSuiteCounts:
                     skipped += 1
                 elif status == "expected" and not has_failed_result and bool(results):
                     passed += 1
+                    verified_source_revisions.extend(
+                        annotation.get("description")
+                        for annotation in test_entry.get("annotations") or []
+                        if isinstance(annotation, dict)
+                        and annotation.get("type") == "threadlane_source_revision"
+                        and isinstance(annotation.get("description"), str)
+                    )
                 else:
                     failed += 1
         for child_suite in suite.get("suites") or []:
@@ -729,6 +775,8 @@ def verify_playwright_json_report(report_path: Path) -> PlaywrightSuiteCounts:
         raise AcceptanceError(
             f"Playwright pass count mismatch (passed={passed}, total={total})."
         )
+    if expected_source_revision is not None and verified_source_revisions != [expected_source_revision]:
+        raise AcceptanceError("Browser did not verify its embedded source revision.")
     return PlaywrightSuiteCounts(total=total, passed=passed, failed=failed, skipped=skipped)
 
 
@@ -3036,6 +3084,7 @@ def execute_browser_stage(
     layout: ChildIsolationLayout,
     *,
     explicit_launcher: Path | None,
+    expected_source_revision: str | None = None,
 ) -> PlaywrightSuiteCounts:
     browser_dir = ensure_private_dir(run_dir / "browser")
     logs_dir = ensure_private_dir(run_dir / "logs")
@@ -3046,8 +3095,12 @@ def execute_browser_stage(
         extra_env={
             "THREADLANE_ACCEPTANCE_ARTIFACT_DIR": str(browser_dir),
             "THREADLANE_ACCEPTANCE_REPO_ROOT": str(repo_root),
-            "THREADLANE_DESKTOP_SOURCE_DIR": str(repo_root / "apps" / "desktop"),
+            **(
+                {"THREADLANE_DESKTOP_SOURCE_DIR": str(repo_root / "apps" / "desktop")}
+                if expected_source_revision is None else {}
+            ),
             "THREADLANE_PLAYWRIGHT_PORT": str(port),
+            "THREADLANE_EXPECT_SOURCE_REVISION": expected_source_revision or "",
         },
     )
 
@@ -3070,7 +3123,7 @@ def execute_browser_stage(
         raise AcceptanceError(
             f"Playwright browser acceptance exited with code {proc.returncode}: {detail}"
         )
-    return verify_playwright_json_report(report_path)
+    return verify_playwright_json_report(report_path, expected_source_revision)
 
 
 def resolve_vm_store_artifacts_dir(store_out: Path) -> Path:
@@ -3323,6 +3376,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "repo_root": str(repo_root),
                 "artifact_dir": str(validated_target.artifact_dir),
                 "artifact_inside_repo": validated_target.inside_repo,
+                "requires_same_tree": args.stage == "all",
                 "desktop_launch_flags_enforced": sample_desktop_cmd[1:],
                 "child_isolation": {
                     "private_home": True,
@@ -3336,6 +3390,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(plan, indent=2))
             return 0
 
+        release_identity = None
+        if args.stage == "all":
+            if explicit_launcher is not None:
+                raise AcceptanceError("Full desktop acceptance requires the same-checkout Nix browser launcher.")
+            release_identity = release_source_identity(repo_root)
         pre_status = capture_repo_status_porcelain(repo_root)
         base_artifact_dir = ensure_directory_preserving_existing(
             validated_target.artifact_dir,
@@ -3354,10 +3413,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 run_dir,
                 layout,
                 explicit_launcher=explicit_launcher,
+                expected_source_revision=(
+                    release_identity["source_revision"] if release_identity is not None else None
+                ),
             )
 
         if args.stage in ("all", "vm"):
             vm_report = execute_vm_stage(repo_root, run_dir, layout)
+            if release_identity is not None:
+                verify_guide_identity(vm_report.get("guide_identity"), release_identity, "Wayland VM")
+                if release_source_identity(repo_root) != release_identity:
+                    raise AcceptanceError("Source revision or guide bytes changed during acceptance.")
 
         post_status = capture_repo_status_porcelain(repo_root)
         if post_status != pre_status:
@@ -3380,6 +3446,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stage": args.stage,
             "status": "passed" if full_passed else f"partial_{args.stage}_passed",
             "full_desktop_acceptance": full_passed,
+            "source_identity": release_identity,
             "run_dir": str(run_dir),
             "browser": (
                 {
@@ -3396,6 +3463,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {
                     "executed": True,
                     "status": vm_report.get("status"),
+                    "guide_identity": vm_report.get("guide_identity"),
                     "checks": vm_report.get("checks"),
                     "compositor_invariants": vm_report.get("compositor_invariants"),
                     "guest_input": vm_report.get("guest_input"),

@@ -10,6 +10,26 @@ supervisor, descriptor, `supervisor.lock`, sole-owner `Core`, and clean-shutdown
 does not add a dependency, a second Codex backend, a SQLite/ledger migration, an OS service, a
 signal helper, or a new framework.
 
+## Compare the desktop and a connected chat
+
+**Settings → Codex integration → Package and guide identity** shows the version,
+source revision when known, guide version and SHA-256 values bundled with the
+desktop. The packaged `threadlane guide --identity` prints the same fields for
+that CLI, offline.
+
+In a paired chat, `operating_guide` also reports `guide_identity` and
+`serving_process_id`. That PID is the MCP process serving this connection.
+The supervisor's PID and capability contract are a separate observation.
+Code built without clean source metadata reports an unknown revision while
+retaining the exact embedded document hashes.
+
+A busy chat may still use its original MCP process while a new chat reads the
+updated package registration. Compare each chat's returned metadata with the
+intended local package. If an older process omits these fields, its source
+revision is unknown. Keep the original binding and delivery receipts, and let
+busy work finish in its owning chat. A matching digest proves which guide bytes
+were served. Existing paired identity and scope checks still govern every run.
+
 ## Compatibility is capability-based, not package-version-based
 
 A live supervisor advertises a bounded authenticated record through

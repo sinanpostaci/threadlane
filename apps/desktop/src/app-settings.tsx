@@ -709,6 +709,42 @@ export function SettingsPanel({
             ) : null}
           </dl>
         </details>
+        <details className="tl-inline-disclosure">
+          <summary className="tl-inline-summary">
+            <ChevronRight
+              size={14}
+              className="tl-disclosure-chevron"
+              aria-hidden="true"
+            />
+            <span>Package and guide identity</span>
+          </summary>
+          {codexReport.bundled_guide ? (
+            <dl className="tl-kv-grid">
+              <dt>Desktop package</dt>
+              <dd>{codexReport.bundled_guide.package_version}</dd>
+              <dt>Source revision</dt>
+              <dd>{codexReport.bundled_guide.source_revision ?? 'Unknown'}</dd>
+              <dt>Bundled guide version</dt>
+              <dd>{codexReport.bundled_guide.guide_version}</dd>
+              <dt>Guide SHA-256</dt>
+              <dd>
+                <code>{codexReport.bundled_guide.guide_sha256}</code>
+              </dd>
+              <dt>Worker quickstart SHA-256</dt>
+              <dd>
+                <code>{codexReport.bundled_guide.quickstart_sha256}</code>
+              </dd>
+            </dl>
+          ) : (
+            <Text size="1" color="gray">
+              Bundled guide identity is unavailable.
+            </Text>
+          )}
+          <Text as="p" size="1" color="gray">
+            Ask the connected Codex chat for its operating guide identity and serving process ID.
+            An open chat can still be using an earlier package.
+          </Text>
+        </details>
       </Flex>
     </Card>
   );
@@ -978,6 +1014,7 @@ export function SettingsPanel({
                 style={{
                   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
                 }}
+                title={desktopBuildIdentity.revision ?? undefined}
               >
                 {desktopBuildIdentity.displayValue}
               </Text>

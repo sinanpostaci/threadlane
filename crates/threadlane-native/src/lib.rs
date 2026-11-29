@@ -316,6 +316,7 @@ pub use rpc::{
     DEFAULT_PROXY_TIMEOUT, MAX_RPC_FRAME_BYTES, MAX_RPC_STDERR_BYTES, MAX_RPC_TOTAL_STDOUT_BYTES,
     MAX_SKIPPED_NOTIFICATIONS,
 };
+pub use threadlane::OperatingGuideIdentity;
 pub use threadlane_authority::{
     ApprovalRecord, ApprovalSummary, AuthorityError, AuthorityStore, MaterializedPlan,
     OperatorApprovalRequest,

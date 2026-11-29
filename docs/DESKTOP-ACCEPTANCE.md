@@ -130,7 +130,22 @@ python3 scripts/desktop-acceptance.py \
 
 ---
 
-## 6. Acceptance Boundaries, Provenance, and Unsupported Cases
+## 6. Same-checkout release acceptance
+
+The combined run requires a clean Git checkout and its Nix Playwright launcher.
+Playwright checks the revision embedded in the running browser build. The
+Wayland guest reads the packaged CLI's embedded revision and guide hashes.
+The runner compares both guide hashes with the checkout and rechecks it after
+both stages before writing `acceptance-summary.json`. A missing or different
+revision or hash fails the combined run.
+
+Linux source CI runs the published ordinary closure examples and the desktop
+acceptance wrapper tests. The Linux packaging workflow also runs the combined
+browser and Wayland gate and compares the staged CLI's guide identity before
+upload. This fixtures gate covers desktop and package provenance. The native
+Codex canary needs a separately authorized disposable chat.
+
+## 7. Acceptance Boundaries, Provenance, and Unsupported Cases
 
 - **Source inspection and offline harness unit tests are NOT final real VM acceptance:** Passing `scripts/test_desktop_acceptance.py` or `scripts/desktop-acceptance.py --dry-run` only validates runner isolation, non-destructive staging, persistent-input/paint-readiness helper logic, and fail-closed report verification. Real native Wayland and tray acceptance is only established by building and executing the actual NixOS QEMU VM test (`--stage all --require-full-acceptance`) against the integrated `threadlane` and `threadlane-desktop` binaries.
 - **Provenance of input-capability evidence vs pending outside-click qualification:** In isolated Wayland diagnostics, a bare headless Sway compositor (`wl_seat` `capabilities == 0`) lacks delivered pointer/keyboard input; adding a persistent virtual pointer (`capabilities == 1`) enables real `waybar` `StatusNotifierItem.Activate`, `2x` `360x320` popup geometry, and pointer-transit/dwell checks, while `click_outside_dismiss` still observed `nativeFocus=false` when no persistent keyboard device existed before app launch. Qualification of `click_outside_dismiss` and the full 14-check sequence under persistent `pointer|keyboard` (`capabilities == 3`, valid XKB v1 keymap, zero setup keypresses) remains **pending** actual VM execution; this fixture update does **not** claim that outside-click passes or that zero product defects remain.

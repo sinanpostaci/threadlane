@@ -81,10 +81,10 @@ pub use descriptor::{
 };
 pub use error::{ApiError, Error, ErrorCode};
 pub use mcp::{
-    OperatingGuideParams, OperatingGuideResponse, ThreadlaneMcpServer, NATIVE_OPERATOR_DOC_PATH,
-    OPERATING_GUIDE_CLI_COMMAND, OPERATING_GUIDE_DOC_PATH, OPERATING_GUIDE_MARKDOWN,
-    OPERATING_GUIDE_TOOL, OPERATING_GUIDE_VERSION, PAIRED_MCP_STARTUP_INSTRUCTIONS,
-    SCOPED_MCP_STARTUP_INSTRUCTIONS,
+    OperatingGuideIdentity, OperatingGuideParams, OperatingGuideResponse, ThreadlaneMcpServer,
+    NATIVE_OPERATOR_DOC_PATH, OPERATING_GUIDE_CLI_COMMAND, OPERATING_GUIDE_DOC_PATH,
+    OPERATING_GUIDE_MARKDOWN, OPERATING_GUIDE_TOOL, OPERATING_GUIDE_VERSION,
+    PAIRED_MCP_STARTUP_INSTRUCTIONS, SCOPED_MCP_STARTUP_INSTRUCTIONS,
 };
 pub use native_endpoint::NativeReconnectConfig;
 pub use native_tool_output::{NativeNotificationDelivery, NativeToolOutputConfig};

@@ -11,7 +11,7 @@ use threadlane_native::codex_setup::{
 use threadlane_native::codex_skill::{
     resolve_codex_skills_dir, run_codex_skill_setup, CodexSkillSetupReport, CodexSkillSetupRequest,
 };
-use threadlane_native::NativeError;
+use threadlane_native::{NativeError, OperatingGuideIdentity};
 
 use crate::AppError;
 
@@ -23,6 +23,7 @@ pub(crate) struct DesktopCodexSetupReport {
     pub(crate) mcp: CodexSetupReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) skill_setup: Option<CodexSkillSetupReport>,
+    pub(crate) bundled_guide: OperatingGuideIdentity,
 }
 
 impl DesktopCodexSetupReport {
@@ -30,6 +31,7 @@ impl DesktopCodexSetupReport {
         Self {
             mcp: CodexSetupReport::checking(config_path),
             skill_setup: None,
+            bundled_guide: OperatingGuideIdentity::current(),
         }
     }
 }
@@ -164,6 +166,7 @@ impl CodexSetupService {
                     "internal_join_error",
                     "Background Codex MCP setup task terminated unexpectedly.",
                 ),
+                bundled_guide: OperatingGuideIdentity::current(),
                 skill_setup: Some(CodexSkillSetupReport::error(
                     CodexSetupMode::Apply,
                     None,
@@ -248,6 +251,7 @@ pub(crate) fn execute_desktop_codex_setup(
     DesktopCodexSetupReport {
         mcp,
         skill_setup: Some(skill_setup),
+        bundled_guide: OperatingGuideIdentity::current(),
     }
 }
 

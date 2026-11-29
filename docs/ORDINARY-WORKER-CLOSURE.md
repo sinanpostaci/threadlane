@@ -2,6 +2,13 @@
 
 The paired guide is `2026-11-19.v5`; the packaged legacy template remains `2026-11-19.v2`. For supported small native reviews, select `ordinary_review_scope` with the actual approval, task, item and authorized source files before the single guarded start. It retains the original verified origin and optional clean source baseline without granting execution authority. On a real callback call `ordinary_review_notice({approval_id})` first on the connected paired route. It verifies that original origin, validates and acknowledges actual scoped pages, reconciles the original result and prepares bounded physical evidence. It never accepts semantics or completes work. Progress waits for a further actual callback; unknown, stale, missing, foreign or partial evidence stops without retry or fallback. At `ready_for_semantic_review` decide independently and use the guarded decision. The source baseline does not prove continuous unchanged state.
 
+Before planning, choose the delivery checks. Native review reads regular UTF-8
+files up to 64 KiB each and 256 KiB total. For large or binary files, agree on a
+separate semantic inspection that can open the delivered content. The
+digest-only `inspect-delivery` route reads up to 16 MiB per file and 32 MiB total.
+Keep a visible check pending when the selected evidence cannot establish the
+acceptance condition.
+
 For native review, retain the successful `ordinary_review_scope` response's
 `structuredContent.data` with the originating binding and backlog item. Keep a
 separate receipt for each parallel task. Use the original scope receipt for

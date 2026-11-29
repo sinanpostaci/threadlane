@@ -1798,6 +1798,10 @@ let
             # Verify unified CLI binary is available on PATH alongside threadlane-desktop.
             cli_ver = run_checked(["threadlane", "--version"], env=client_env)
             log(f"Verified CLI binary: {cli_ver.stdout.strip()}")
+            guide_identity = json.loads(
+                run_checked(["threadlane", "guide", "--identity"], env=client_env).stdout
+            )
+
 
             input_fixture.assert_running(
                 "persistent guest input helper before threadlane-desktop launch"
@@ -2528,6 +2532,7 @@ let
                 "status": "passed",
                 "wayland_display": wayland_display,
                 "desktop_exit_code": exit_code,
+                "guide_identity": guide_identity,
                 "compositor_invariants": compositor_invariants,
                 "guest_input": guest_input_summary,
                 "rendering_environment": rendering_environment,

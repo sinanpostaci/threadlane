@@ -4273,6 +4273,7 @@ export interface InstallWorkspaceTauriOptions {
   initialLocalStorage?: Record<string, string>;
   toolProbeReplies?: Record<string, ToolProbeFixtureReply[]>;
   codexSetup?: CodexSetupReport;
+  codexSetupApplyReply?: CodexSetupReport;
   openCodexChatError?: { code: string; message: string } | null;
 }
 
@@ -4351,6 +4352,7 @@ export async function installWorkspaceTauriFixture(
       toolVersions: DesktopToolVersionsSnapshot;
       toolStatus: ToolStatus[];
       codexSetup: CodexSetupReport;
+      codexSetupApplyReply?: CodexSetupReport;
       openCodexChatError: { code: string; message: string } | null;
       desktopBridge: DesktopSnapshot;
       toolProbeReplies: Record<string, ToolProbeFixtureReply[]>;
@@ -4401,7 +4403,16 @@ export async function installWorkspaceTauriFixture(
         }
         const change = rawChange as Record<string, unknown>;
         const next = cloneJson(currentRegistry);
-        if (change.op === 'upsert_profile') {
+        if (change.op === 'upsert_models') {
+          if (!Array.isArray(change.models) || change.models.length === 0) {
+            throw { code: 'invalid_model', message: 'Model import is empty.' };
+          }
+          for (const model of change.models as RegistrySnapshot['models']) {
+            const index = next.models.findIndex((saved) => saved.id === model.id);
+            if (index === -1) next.models.push(model);
+            else next.models[index] = model;
+          }
+        } else if (change.op === 'upsert_profile') {
           const rawProfile = change.profile;
           if (!rawProfile || typeof rawProfile !== 'object' || Array.isArray(rawProfile)) {
             throw { code: 'invalid_profile', message: 'Profile must be an object.' };
@@ -4676,6 +4687,12 @@ export async function installWorkspaceTauriFixture(
             case 'desktop_codex_setup_status':
             case 'desktop_codex_setup_recheck':
               return cloneJson(currentCodexSetup);
+            case 'desktop_codex_setup_apply':
+              if (!seed.codexSetupApplyReply) {
+                throw { code: 'unsupported_test_command', message: 'Unexpected Codex setup apply.' };
+              }
+              currentCodexSetup = cloneJson(seed.codexSetupApplyReply);
+              return cloneJson(currentCodexSetup);
             case 'desktop_snapshot':
               return cloneJson(seed.desktopBridge);
             case 'desktop_plan_approvals':
@@ -4812,6 +4829,7 @@ export async function installWorkspaceTauriFixture(
       toolVersions,
       toolStatus,
       codexSetup,
+      codexSetupApplyReply: options.codexSetupApplyReply,
       openCodexChatError,
       desktopBridge,
       toolProbeReplies: options.toolProbeReplies ?? {},

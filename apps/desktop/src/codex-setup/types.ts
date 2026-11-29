@@ -31,6 +31,14 @@ export interface CodexSkillSetupReport {
   message: string;
 }
 
+interface BundledGuideIdentity {
+  package_version: string;
+  source_revision: string | null;
+  guide_version: string;
+  guide_sha256: string;
+  quickstart_sha256: string;
+}
+
 export interface CodexSetupReport {
   state: CodexSetupState;
   mode: CodexSetupMode;
@@ -43,6 +51,7 @@ export interface CodexSetupReport {
   message: string;
   /** Present only when the desktop backend reports bundled skill installation. */
   skill_setup?: CodexSkillSetupReport | null;
+  bundled_guide?: BundledGuideIdentity;
 }
 
 export type CodexSetupBadgeTone =
@@ -176,6 +185,7 @@ export function normalizeCodexSetupReport(raw: unknown): CodexSetupReport {
       ? obj.message.trim()
       : defaultMessageForState(state);
 
+  const bundledGuide = normalizeBundledGuideIdentity(obj.bundled_guide);
   return {
     state,
     mode,
@@ -188,6 +198,33 @@ export function normalizeCodexSetupReport(raw: unknown): CodexSetupReport {
     error_code: errorCode,
     message,
     skill_setup: normalizeCodexSkillSetup(obj.skill_setup),
+    ...(bundledGuide ? { bundled_guide: bundledGuide } : {}),
+  };
+}
+
+function normalizeBundledGuideIdentity(raw: unknown): BundledGuideIdentity | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const { package_version, source_revision, guide_version, guide_sha256, quickstart_sha256 } =
+    raw as Record<string, unknown>;
+  const isHash = (value: unknown): value is string =>
+    typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  const isVersion = (value: unknown): value is string =>
+    typeof value === 'string' && /^[A-Za-z0-9.+-]{1,80}$/.test(value);
+  if (!isVersion(package_version) || !isVersion(guide_version) ||
+      !isHash(guide_sha256) || !isHash(quickstart_sha256)) {
+    return null;
+  }
+  return {
+    package_version,
+    source_revision:
+      typeof source_revision === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(source_revision)
+        ? source_revision
+        : null,
+    guide_version,
+    guide_sha256,
+    quickstart_sha256,
   };
 }
 

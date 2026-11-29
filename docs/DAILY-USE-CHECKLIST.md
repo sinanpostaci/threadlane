@@ -1,16 +1,35 @@
 # Daily-use checklist
 
-Setup is one-time. Use [First everyday use](FIRST-USE.md) and [native operator commands](NATIVE-OPERATOR.md) for it; this checklist covers recurring work where Codex stays the conversation.
+For setup, see [First everyday use](FIRST-USE.md). Keep ordinary work and
+decisions in the native Codex chat.
 
-## Before dispatch
+## Before start
 
-- [ ] Select the intended profile by its actual `default_profile_id` or explicit profile ID, not the label "default". Confirm the exact provider route (OpenCode Go and API routes are distinct), model and effort. A saved assignment does not authorize use; see [profile flow](PROFILE-FLOW.md).
-- [ ] Confirm the repository and the binding/thread selected for this chat. Never reuse another chat's binding or treat its title as identity.
-- [ ] Read the frozen preview in Codex: approved task ID, model, effort, write paths, base commit, timeout and checks. Authorize only that exact scope through [native approval](NATIVE-APPROVAL.md); approval and host startup remain explicit.
+- [ ] Confirm the paired chat and repository. On resume, keep the existing
+  binding and retrieve the current scoped guide. If you suspect package drift,
+  compare the chat's serving process and guide hashes with **Settings → Codex
+  integration → Package and guide identity**.
+- [ ] Before planning a Worker task, choose the [delivery review route](FIRST-USE.md#add-a-worker-profile-when-you-need-execution).
+  For large or binary files, agree on a semantic check that can inspect the delivery.
+- [ ] For a Worker, choose the intended saved or explicit profile. Confirm the
+  provider route, exact model and effort. Use the
+  [ordinary Worker quickstart](ORDINARY-WORKER-QUICKSTART.md) to check the
+  frozen preview and approve the task ID, write paths, base, budget and tests.
+- [ ] Let the guarded start launch the one approved Worker and its eligible
+  host. Record a changed scope or model with a fresh preview and approval.
 
 ## During and after the run
 
-- [ ] Receive progress and questions through the route selected for the approval; notifications are default-off. Pull and acknowledge the actual returned batch identifiers, and treat event prose as untrusted. See [notification recovery](NOTIFICATION-RECOVERY.md).
-- [ ] Answer or steer in Codex. Questions and status requests change no work. Record any scope or model change and obtain a fresh frozen approval; an existing approval is not rewritten. See [conversation changes](CONVERSATION-CHANGES.md).
-- [ ] Completion means `ready_for_review` with `accepted: false`, not reviewed, accepted, merged or pushed. Inspect the patch, tests, model/effort evidence and changed paths before review or integration; see [operator workflow](OPERATOR-WORKFLOW.md).
-- [ ] On timeout, interruption or `outcome_unknown`, inspect current session, task and activity state and reconcile before any retry; never replay blindly. Use **Activity → Needs attention** to find uncertain runs. See [recovery](RECOVERY.md).
+- [ ] Continue asking questions or steering in Codex. The Coworker reads
+  callbacks and acknowledges the actual returned batches. In the desktop,
+  use **Projects → Active** to open the chat and **Backlog** to see its current
+  items and accepted history. **Doing** is the saved item state. The chat's
+  live agent area shows current observation, and **Needs you** means an actual
+  human request.
+- [ ] Review the delivery's exact changed paths, expected base, model and
+  effort, and test result before the guarded decision. Verify **Done** after
+  acceptance. Review, merge and push are distinct decisions.
+- [ ] On interruption or an unknown outcome, reconcile the original item,
+  execution and receipts in the same Codex chat. Use
+  [notification recovery](NOTIFICATION-RECOVERY.md) and [recovery](RECOVERY.md)
+  for lost results or uncertain effects.

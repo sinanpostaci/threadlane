@@ -15,6 +15,8 @@ use threadlane_core::observation::{
 };
 use threadlane_core::{BacklogItemKind, EventKind};
 
+use sha2::{Digest, Sha256};
+
 use crate::client::ScopedClient;
 use crate::closure_template::{closure_template_source_sha256, CLOSURE_TEMPLATE_VERSION};
 use crate::error::Error;
@@ -36,6 +38,49 @@ pub const OPERATING_GUIDE_CLI_COMMAND: &str = "threadlane guide";
 
 /// Canonical English operating guide Markdown embedded at compile time from `docs/MCP-OPERATING-GUIDE.md`.
 pub const OPERATING_GUIDE_MARKDOWN: &str = include_str!("../../../docs/MCP-OPERATING-GUIDE.md");
+
+/// Canonical ordinary Worker quickstart included in the same package as the guide.
+pub const ORDINARY_WORKER_QUICKSTART_MARKDOWN: &str =
+    include_str!("../../../docs/ORDINARY-WORKER-QUICKSTART.md");
+
+/// Read-only identity of the guide bytes compiled into this package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatingGuideIdentity {
+    /// Package version reported by Cargo.
+    pub package_version: String,
+    /// Clean Git revision supplied by a source-aware packaging build, if known.
+    pub source_revision: Option<String>,
+    /// Human-readable operating guide version.
+    pub guide_version: String,
+    /// SHA-256 of the complete canonical operating guide.
+    pub guide_sha256: String,
+    /// SHA-256 of the ordinary Worker quickstart.
+    pub quickstart_sha256: String,
+}
+
+impl OperatingGuideIdentity {
+    /// Identify this build without consulting local configuration or a supervisor.
+    pub fn current() -> Self {
+        let source_revision = option_env!("THREADLANE_BUILD_REVISION")
+            .filter(|revision| {
+                matches!(revision.len(), 40 | 64)
+                    && revision
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+            .map(str::to_owned);
+        Self {
+            package_version: env!("CARGO_PKG_VERSION").to_owned(),
+            source_revision,
+            guide_version: OPERATING_GUIDE_VERSION.to_owned(),
+            guide_sha256: format!("{:x}", Sha256::digest(OPERATING_GUIDE_MARKDOWN.as_bytes())),
+            quickstart_sha256: format!(
+                "{:x}",
+                Sha256::digest(ORDINARY_WORKER_QUICKSTART_MARKDOWN.as_bytes())
+            ),
+        }
+    }
+}
 
 /// Short, critical-first startup instructions advertised by [`ThreadlaneMcpServer`] via `ServerConfig::with_instructions`.
 ///
@@ -75,6 +120,12 @@ pub struct OperatingGuideResponse {
     pub template_version: String,
     /// Lowercase SHA-256 digest of the trusted closure template source bytes.
     pub source_sha256: String,
+    /// Identity of the compiled guide returned by the serving MCP process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide_identity: Option<OperatingGuideIdentity>,
+    /// Local PID of the process serving this guide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_process_id: Option<u32>,
 }
 
 impl OperatingGuideResponse {
@@ -89,6 +140,8 @@ impl OperatingGuideResponse {
             guide_markdown: OPERATING_GUIDE_MARKDOWN.to_string(),
             template_version: CLOSURE_TEMPLATE_VERSION.to_string(),
             source_sha256: closure_template_source_sha256(),
+            guide_identity: Some(OperatingGuideIdentity::current()),
+            serving_process_id: Some(std::process::id()),
         }
     }
 }

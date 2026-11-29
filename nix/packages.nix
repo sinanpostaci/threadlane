@@ -16,7 +16,7 @@ let
       builtins.match "[0-9a-f]{40}" sourceRevision != null
       || builtins.match "[0-9a-f]{64}" sourceRevision != null
     );
-  desktopBuildIdentity =
+  packageSourceIdentity =
     if sourceDirtyRevision != null then
       "dirty"
     else if hasFullCleanRevision then
@@ -68,7 +68,7 @@ let
     # The frontend parser treats a missing value, a dirty source, or malformed
     # metadata as explicitly dirty or unknown.
     env = {
-      VITE_THREADLANE_DESKTOP_BUILD_IDENTITY = desktopBuildIdentity;
+      VITE_THREADLANE_DESKTOP_BUILD_IDENTITY = packageSourceIdentity;
     };
 
     # The package only supplies the embedded web assets for the Tauri binary;
@@ -114,6 +114,7 @@ let
     inherit version;
     src = source;
     cargoLock.lockFile = source + "/Cargo.lock";
+    env.THREADLANE_BUILD_REVISION = packageSourceIdentity;
     cargoBuildFlags = [
       "--locked"
       "--package" "threadlane"
@@ -141,6 +142,7 @@ let
     cargoRoot = "apps/desktop/src-tauri";
     buildAndTestSubdir = "apps/desktop/src-tauri";
     cargoLock.lockFile = source + "/apps/desktop/src-tauri/Cargo.lock";
+    env.THREADLANE_BUILD_REVISION = packageSourceIdentity;
     # Tauri treats builds without this dependency feature as development builds
     # and tries to load tauri.conf.json's devUrl instead of the embedded assets.
     cargoBuildFlags = [
@@ -195,6 +197,7 @@ let
     text = ''
       desktop_src="''${THREADLANE_DESKTOP_SOURCE_DIR:-${source}/apps/desktop}"
       export THREADLANE_DESKTOP_SOURCE_DIR="$desktop_src"
+      export THREADLANE_FIRST_USE_DOC="${source}/docs/FIRST-USE.md"
 
       stage_dir="$(python3 "${source}/scripts/desktop-acceptance.py" --prepare-playwright-stage)"
 
@@ -259,6 +262,7 @@ let
       link_pw_pkg "playwright-core"
 
       export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
+      export VITE_THREADLANE_DESKTOP_BUILD_IDENTITY=${packageSourceIdentity}
       export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="1"
       export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS="true"
 

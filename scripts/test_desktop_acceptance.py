@@ -567,6 +567,37 @@ class DesktopAcceptanceFailClosedVerificationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_full_acceptance_rejects_missing_foreign_or_duplicate_source_proofs(self) -> None:
+        report_file = self.base / "playwright-results.json"
+        revision = "a" * 40
+        browser_test = {"status": "expected", "results": [{"status": "passed"}]}
+        report = {"suites": [{"specs": [{"tests": [browser_test]}]}]}
+        for found in ([], ["b" * 40], [revision, revision]):
+            browser_test["annotations"] = [
+                {"type": "threadlane_source_revision", "description": item}
+                for item in found
+            ]
+            report_file.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(da.AcceptanceError, "embedded source revision"):
+                da.verify_playwright_json_report(report_file, revision)
+        browser_test["annotations"] = [
+            {"type": "threadlane_source_revision", "description": revision}
+        ]
+        report_file.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(da.verify_playwright_json_report(report_file, revision).passed, 1)
+
+        expected = {
+            "source_revision": revision,
+            "guide_sha256": "b" * 64,
+            "quickstart_sha256": "c" * 64,
+        }
+        da.verify_guide_identity(expected, expected, "Wayland VM")
+        with self.assertRaisesRegex(da.AcceptanceError, "did not report"):
+            da.verify_guide_identity(None, expected, "Wayland VM")
+        for field in expected:
+            with self.assertRaisesRegex(da.AcceptanceError, field + " differs"):
+                da.verify_guide_identity({**expected, field: "different"}, expected, "Wayland VM")
+
     def test_playwright_report_fails_closed_on_zero_failed_or_skipped_tests(self) -> None:
         report_file = self.base / "playwright-results.json"
 

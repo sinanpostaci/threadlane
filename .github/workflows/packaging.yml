@@ -36,7 +36,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  linux-desktop-acceptance:
+    name: Linux browser and Wayland release gate
+    if: ${{ !inputs.skip_artifacts }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out the package source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Allow the isolated NixOS test VM to use KVM
+        run: |
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Run same-checkout browser and native Wayland acceptance
+        run: |
+          python3 scripts/desktop-acceptance.py --require-full-acceptance \
+            --artifact-dir "${RUNNER_TEMP}/threadlane-acceptance"
+
+      - name: Upload desktop acceptance proof
+        uses: actions/upload-artifact@v4
+        with:
+          name: threadlane-linux-desktop-acceptance
+          path: ${{ runner.temp }}/threadlane-acceptance/runs/*/acceptance-summary.json
+          if-no-files-found: error
+          retention-days: 7
+
   source-build:
+    needs: linux-desktop-acceptance
+    if: ${{ always() && !cancelled() }}
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ (inputs.skip_artifacts && inputs.skip_root_tests) && 45 || 90 }}
@@ -48,8 +85,14 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       RUST_BACKTRACE: "1"
+      THREADLANE_BUILD_REVISION: ${{ github.sha }}
+      VITE_THREADLANE_DESKTOP_BUILD_IDENTITY: ${{ github.sha }}
 
     steps:
+      - name: Require the same-checkout desktop acceptance gate
+        if: ${{ !inputs.skip_artifacts && runner.os == 'Linux' && needs.linux-desktop-acceptance.result != 'success' }}
+        run: exit 1
+
       - name: Check out source
         uses: actions/checkout@v4
         with:
@@ -116,6 +159,9 @@ jobs:
       - name: Type-check and build frontend
         run: npm --prefix apps/desktop run build
 
+      - name: Run published ordinary Worker closure examples
+        run: node skills/threadlane/references/ordinary-closure.test.mjs
+
       - name: Run frontend tests
         run: npm --prefix apps/desktop test
 
@@ -161,6 +207,10 @@ jobs:
           CARGO_TARGET_DIR: target/desktop
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
 
+      - name: Run desktop acceptance wrapper tests
+        if: runner.os == 'Linux'
+        run: python -m unittest discover -s scripts -p test_desktop_acceptance.py -v
+
       - name: Run offline packaging wrapper tests
         run: python -m unittest discover -s scripts -p test_build_desktop.py -v
 
@@ -171,6 +221,13 @@ jobs:
       - name: Build CLI binary
         if: ${{ !inputs.skip_artifacts }}
         run: cargo build --release --locked --package threadlane
+
+      - name: Download same-checkout desktop acceptance proof
+        if: ${{ !inputs.skip_artifacts && runner.os == 'Linux' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: threadlane-linux-desktop-acceptance
+          path: ${{ runner.temp }}/threadlane-acceptance
 
       - name: Stage build artifacts
         if: ${{ !inputs.skip_artifacts }}
@@ -190,6 +247,26 @@ jobs:
             exit 1
           fi
           cp -r apps/desktop/dist artifacts/frontend-dist
+          if [ "${RUNNER_OS}" = Linux ]; then
+            ./artifacts/threadlane guide --identity > artifacts/guide-identity.json
+            proof_dir="${RUNNER_TEMP}/threadlane-acceptance"
+            proof="$(find "${proof_dir}" -name acceptance-summary.json -type f)"
+            test -f "${proof}"
+            python - "${proof}" "${GITHUB_SHA}" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          proof = json.loads(Path(sys.argv[1]).read_text())
+          identity = json.loads(Path("artifacts/guide-identity.json").read_text())
+          if not proof["full_desktop_acceptance"] or identity["source_revision"] != sys.argv[2]:
+              sys.exit("Missing or foreign desktop acceptance proof")
+          for key in ("source_revision", "guide_sha256", "quickstart_sha256"):
+              if proof["source_identity"][key] != identity[key]:
+                  sys.exit(f"Artifact {key} differs from desktop acceptance")
+          PY
+            cp "${proof}" artifacts/desktop-acceptance.json
+          fi
 
       - name: Upload build artifacts
         if: ${{ !inputs.skip_artifacts }}
