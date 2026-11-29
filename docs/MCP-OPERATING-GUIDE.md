@@ -8,10 +8,10 @@ Version: `2026-11-19.v5`
 - `Coworker` (`conversation_role: "coworker"`) uses the Codex-selected model/effort, not a profile slot. Legacy is opt-in.
 - Retain required source citation file/line ranges and rollout IDs (where required) in conversation context at first use; no extra source lookups if a source is not used, no raw logs or new storage, and no duplicate skill reads.
 - Before edits/tests on an approved Worker item or correction, read the exact item with `backlog_get`. `item_routing` is guidance only. For unstarted `todo` with matching authority, call `backlog_worker_start` once with any preregistered `ordinary_review_scope`. Reconcile running/unknown work; keep terminal outcomes. For pre-start `blocked`, verify the original blocker cleared. A fix/test request grants no bound-repo edits, approvals or sandbox changes. Never match by title. Coworker items keep their workflow.
-- Source edits: `docs/ROADMAP.md`/milestone. Read `docs/NATIVE-OPERATOR.md` for setup/recovery; `docs/PROFILE-FLOW.md`/[legacy](MCP-LEGACY-OPERATING-GUIDE.md) when selected. `operator_context`/quickstart needs only this guide+quickstart. Never bypass checks/fix bindings.
+- Edits follow `docs/ROADMAP.md`/milestone. Setup/recovery uses `docs/NATIVE-OPERATOR.md`. Legacy uses `docs/PROFILE-FLOW.md`/[guide](MCP-LEGACY-OPERATING-GUIDE.md). `operator_context` needs only this guide+quickstart. Never bypass checks/fix bindings.
 - UI is optional observation; explicit acceptance/instrumented evidence apply. Separate confirmed requirements, proposals, assumptions, and open questions. Live schemas govern (missing-capability report). `demo_only: true`; `Steer` guides; `record-change` logs.
 - Workers need a profile; `catalog` lists `coder` (`role_label: "Worker"`), `reviewer`, `Advisor` (legacy `Architect`). Authority freezes profile/rev/model/effort/pins.
-- Read the request and plan. Use the requested or active human conversation language for `prepare_work.summary`, `confirmed_requirements` and `consult_advisor.question` without unnecessarily translating technical data or original human expressions. Keep docs/code/comments/labels English by default.
+- Read the human request and existing plan. Use explicit language preference, else the active human conversation language, for `prepare_work.summary`, `confirmed_requirements` and `consult_advisor.question` without unnecessarily translating technical data or original human expressions. Keep docs/code/comments/labels English by default.
 
 ## Ordinary backlog
 
