@@ -459,6 +459,7 @@ function makeWorkspaceSnapshot(
     job_histories?: WorkspaceJobHistory[];
     messages?: Partial<WorkspaceSnapshot['messages']>;
     chat_work?: WorkspaceSnapshot['chat_work'];
+    bounds?: Partial<WorkspaceSnapshot['bounds']>;
   } = {}
 ): WorkspaceSnapshot {  const generatedAt = overrides.generated_at_ms ?? NOW_MS;
   return normalizeWorkspaceSnapshot({
@@ -498,6 +499,7 @@ function makeWorkspaceSnapshot(
       messages_omitted: 0,
       requests_capped: false,
       jobs_capped: false,
+      ...overrides.bounds,
     },
   });
 }
@@ -1880,8 +1882,8 @@ test('minimal tray never promotes legacy unknown, review, failed, or running job
 
   const model = projectMinimalTrayModel(snapshot, { nowMs: NOW_MS });
   assert.equal(model.status, 'empty');
-  assert.equal(model.workingCount, 0);
-  assert.equal(model.attentionCount, 0);
+  assert.equal(model.workingCount, null);
+  assert.equal(model.attentionCount, null);
   assert.deepEqual(model.rows, []);
 });
 
@@ -1918,8 +1920,8 @@ test('minimal tray keeps Doing and awaiting-check backlog out of Working and Nee
 
   const model = projectMinimalTrayModel(snapshot, { nowMs: NOW_MS });
   assert.equal(model.status, 'empty');
-  assert.equal(model.workingCount, 0);
-  assert.equal(model.attentionCount, 0);
+  assert.equal(model.workingCount, null);
+  assert.equal(model.attentionCount, null);
   assert.deepEqual(model.rows, []);
 });
 
@@ -1994,6 +1996,7 @@ test('minimal tray clears Working for a terminal Done item even when old Worker 
   });
   const snapshot = makeWorkspaceSnapshot({
     chats: [makeChatSummary(identity, { thread_label: 'Finished chat' })],
+    native_samples: [makeNativeSample({ chat_identity: identity })],
     chat_work: [
       makeChatWork(identity, {
         items: [doneItem],
@@ -2073,8 +2076,9 @@ test('minimal tray counts one NeedsYou per chat for actual fresh native waiting 
   });
 
   const model = projectMinimalTrayModel(snapshot, { nowMs: NOW_MS });
-  assert.equal(model.workingCount, 0);
+  assert.equal(model.workingCount, null);
   assert.equal(model.attentionCount, 1);
+  assert.equal(model.liveCountsPartial, true);
   const needsRows = model.rows.filter(
     (row) => row.category === 'needs_human'
   );
@@ -2108,8 +2112,9 @@ test('minimal tray suppresses live indicators on stale samples, expired presence
   const staleModel = projectMinimalTrayModel(staleSnapshot, {
     nowMs: NOW_MS,
   });
-  assert.equal(staleModel.workingCount, 0);
-  assert.equal(staleModel.attentionCount, 0);
+  assert.equal(staleModel.workingCount, null);
+  assert.equal(staleModel.attentionCount, null);
+  assert.equal(staleModel.headerStatusLabel, 'Live status unknown');
   assert.deepEqual(staleModel.rows, []);
   assert.equal(staleModel.isStale, true);
   assert.match(staleModel.emptyMessage ?? '', /withheld/);
@@ -2121,6 +2126,7 @@ test('minimal tray suppresses live indicators on stale samples, expired presence
   });
   const expiredSnapshot = makeWorkspaceSnapshot({
     chats: [makeChatSummary(expiredIdentity, { thread_label: 'Expired chat' })],
+    native_samples: [makeNativeSample({ chat_identity: expiredIdentity })],
     chat_work: [
       makeChatWork(expiredIdentity, {
         items: [expiredItem],
@@ -2138,8 +2144,9 @@ test('minimal tray suppresses live indicators on stale samples, expired presence
   const expiredModel = projectMinimalTrayModel(expiredSnapshot, {
     nowMs: NOW_MS,
   });
-  assert.equal(expiredModel.workingCount, 0);
+  assert.equal(expiredModel.workingCount, null);
   assert.equal(expiredModel.attentionCount, 0);
+  assert.equal(expiredModel.headerStatusLabel, 'Live status partial');
   assert.deepEqual(expiredModel.rows, []);
 
   const refreshIdentity = makeIdentity({ thread_uuid: THREAD_UUID_3 });
@@ -2176,6 +2183,50 @@ test('minimal tray suppresses live indicators on stale samples, expired presence
   assert.equal(emptyModel.attentionCount, 0);
   assert.equal(emptyModel.headerStatusLabel, '0 working · 0 need you');
   assert.deepEqual(emptyModel.rows, []);
+});
+
+test('minimal tray requires complete observations before reporting numeric zero', () => {
+  const identity = makeIdentity();
+  const snapshotWithWork = {
+    chats: [makeChatSummary(identity)],
+    native_samples: [makeNativeSample({ chat_identity: identity })],
+    chat_work: [makeChatWork(identity)],
+  };
+  const confirmedZero = projectMinimalTrayModel(
+    makeWorkspaceSnapshot(snapshotWithWork),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(confirmedZero.workingCount, 0);
+  assert.equal(confirmedZero.attentionCount, 0);
+
+  const truncatedNative = projectMinimalTrayModel(
+    makeWorkspaceSnapshot({
+      ...snapshotWithWork,
+      bounds: { native_samples_omitted: 1 },
+    }),
+    { nowMs: NOW_MS }
+  );
+  assert.equal(truncatedNative.workingCount, null);
+  assert.equal(truncatedNative.attentionCount, null);
+
+  const incompleteWork = [
+    [],
+    [makeChatWork(identity, { availability: 'unavailable' })],
+    [
+      makeChatWork(identity, {
+        bounds: { items_omitted: 1, events_omitted: 0, presence_omitted: 0 },
+      }),
+    ],
+  ];
+  for (const chatWork of incompleteWork) {
+    const partial = projectMinimalTrayModel(
+      makeWorkspaceSnapshot({ ...snapshotWithWork, chat_work: chatWork }),
+      { nowMs: NOW_MS }
+    );
+    assert.equal(partial.workingCount, null);
+    assert.equal(partial.attentionCount, 0);
+    assert.equal(partial.liveCountsPartial, true);
+  }
 });
 
 test('minimal tray keeps same-thread chats isolated by full four-part identity and scoped Codex target', () => {
@@ -2281,7 +2332,8 @@ test('minimal tray preserves loading, unavailable, and partial source failure ha
   const partial = projectMinimalTrayModel(snapshot, { nowMs: NOW_MS });
   assert.equal(partial.status, 'ready');
   assert.equal(partial.workingCount, 1);
-  assert.equal(partial.attentionCount, 0);
+  assert.equal(partial.attentionCount, null);
+  assert.equal(partial.liveCountsPartial, true);
   assert.equal(partial.unavailableSourceCount, 1);
   assert.match(partial.sourceNotice ?? '', /Secondary Repo/);
   assert.match(partial.sourceNotice ?? '', /Permission denied/);
@@ -2429,6 +2481,7 @@ test('tray coordinator confirms a single transient read failure once without dro
       makeChatSummary(waitingIdentity, { thread_label: 'Waiting coworker chat' }),
     ],
     native_samples: [
+      makeNativeSample({ chat_identity: workingIdentity }),
       makeNativeSample({
         chat_identity: waitingIdentity,
         activity: 'waiting_for_input',
@@ -2437,6 +2490,7 @@ test('tray coordinator confirms a single transient read failure once without dro
       }),
     ],
     chat_work: [
+      makeChatWork(waitingIdentity),
       makeChatWork(workingIdentity, {
         items: [
           makeBacklogItem(workingIdentity, {
@@ -2566,6 +2620,7 @@ test('minimal tray withholds live counts as unknown on sustained failure, retain
         last_success_at_ms: NOW_MS + 4_500,
       }),
     ],
+    chat_work: [makeChatWork(workingIdentity)],
   });
 
   let reads = 0;

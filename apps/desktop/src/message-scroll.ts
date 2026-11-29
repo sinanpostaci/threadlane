@@ -3373,7 +3373,7 @@ function hasOmittedChatWorkItems(liveness: ChatWorkLiveness): boolean {
   );
 }
 
-function hasConfirmedNonLiveCurrentDoingWorkers(
+export function hasObservedCurrentDoingWorkers(
   liveness: ChatWorkLiveness,
 ): boolean {
   if (hasOmittedChatWorkItems(liveness)) {
@@ -3409,9 +3409,19 @@ function hasConfirmedNonLiveCurrentDoingWorkers(
   if (!liveness.workAvailable) {
     return false;
   }
+  const observedWorkingItemIds = new Set(
+    liveness.agents.flatMap((agent) =>
+      agent.working && agent.role === 'worker' && agent.itemId !== null
+        ? [agent.itemId]
+        : [],
+    ),
+  );
   const matchedPresence = buildChatWorkMatchedPresenceIndex(liveness);
   for (const item of doingWorkerItems) {
-    if (resolveCurrentWorkerNonLiveEvidence(item, matchedPresence) !== 'confirmed') {
+    if (
+      !observedWorkingItemIds.has(item.item_id) &&
+      resolveCurrentWorkerNonLiveEvidence(item, matchedPresence) !== 'confirmed'
+    ) {
       return false;
     }
   }
@@ -3503,7 +3513,7 @@ export function resolveSidebarChatStatus(
     liveness.coworker.activity === 'idle';
   if (
     hasConfirmedIdleNativeSample &&
-    hasConfirmedNonLiveCurrentDoingWorkers(liveness)
+    hasObservedCurrentDoingWorkers(liveness)
   ) {
     return {
       kind: 'idle',

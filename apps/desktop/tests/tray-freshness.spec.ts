@@ -8,6 +8,7 @@ import {
   type WorkspaceSnapshot,
 } from '../src/workspace-contract.ts';
 import {
+  advanceWorkspaceGeneratedAtFixture,
   buildInteractiveWorkspaceSnapshot,
   buildMinimalChatWorkspaceSnapshot,
   CHAT_ALPHA_IDENTITY,
@@ -142,6 +143,16 @@ function buildSingleWorkingCoworkerTraySnapshot(
       },
     ],
     job_histories: [],
+    chat_work: [
+      {
+        identity: { ...CHAT_ALPHA_IDENTITY },
+        availability: 'available',
+        items: [],
+        events: [],
+        worker_presence: [],
+        bounds: { items_omitted: 0, events_omitted: 0, presence_omitted: 0 },
+      },
+    ],
     messages: {
       ...base.messages,
       availability: 'available',
@@ -503,12 +514,12 @@ test.describe('System tray passive sample staleness', () => {
       // With real timers running and the snapshot read still stalled, the 1s visible
       // age clock must recompute projection staleness without any new producer reply.
       await expect(workingBadges).toHaveCount(0, { timeout: 3_500 });
-      await expect(page.locator('.tl-tray-counts')).toContainText('0 working');
+      await expect(page.locator('.tl-tray-counts')).toHaveText('Live status unknown');
       await expect(workingRows).toHaveCount(0);
 
       const emptyStateBox = page.locator('.tl-tray-state-box');
       await expect(emptyStateBox).toBeVisible();
-      await expect(emptyStateBox).toContainText('No active or recent work');
+      await expect(emptyStateBox).toContainText('Live status unknown');
       await expect(emptyStateBox).toContainText(
         'Live chat indicators are withheld until a fresh sample arrives.'
       );
@@ -655,7 +666,7 @@ test.describe('System tray passive sample staleness', () => {
       await expect(workingBadges).toHaveCount(0, { timeout: 1_500 });
       await expect(workingRows).toHaveCount(0);
       await expect(emptyStateBox).toBeVisible();
-      await expect(emptyStateBox).toContainText('No active or recent work');
+      await expect(emptyStateBox).toContainText('Live status unknown');
       await expect(emptyStateBox).toContainText(
         'Live chat indicators are withheld until a fresh sample arrives.'
       );
@@ -800,7 +811,7 @@ test.describe('System tray passive sample staleness', () => {
       await expect(workingBadges).toHaveCount(0, { timeout: 1_000 });
       await expect(workingRows).toHaveCount(0);
       await expect(emptyStateBox).toBeVisible();
-      await expect(emptyStateBox).toContainText('No active or recent work');
+      await expect(emptyStateBox).toContainText('Live status unknown');
       await expect(emptyStateBox).toContainText(
         'Live chat indicators are withheld until a fresh sample arrives.'
       );
@@ -833,6 +844,74 @@ test.describe('System tray passive sample staleness', () => {
         await runBoundedCleanup(() => page.close());
       }
     }
+  });
+
+  test('withholds expired live counts beside a retained Done result and shows a partially refreshed count', async ({
+    page,
+  }) => {
+    const initialSnapshot = updateNativeActivityFixture(
+      buildMinimalChatWorkspaceSnapshot(),
+      CHAT_BETA_SAME_PROJECT_IDENTITY,
+      'waiting_for_input'
+    );
+    const fixedNowMs = initialSnapshot.generated_at_ms;
+    const clock = await installControlledDateBeforeLoad(page, fixedNowMs);
+    const tauri = await installWorkspaceTauriFixture(page, {
+      workspaceSnapshot: initialSnapshot,
+      windowLabel: 'tray',
+    });
+    await page.setViewportSize({ width: 360, height: 320 });
+    await page.goto('/?surface=tray');
+
+    const counts = page.locator('.tl-tray-counts');
+    const workingRows = page.locator('.tl-tray-row[data-category="working"]');
+    const waitingRows = page.locator('.tl-tray-row[data-category="needs_human"]');
+    const resultRow = page.locator('.tl-tray-row[data-category="result"]');
+    await expect(counts.locator('[data-tone="working"]')).toHaveText('1 working');
+    await expect(counts.locator('[data-tone="attention"]')).toHaveText('1 needs you');
+    await expect(workingRows).toHaveCount(1);
+    await expect(waitingRows).toHaveCount(1);
+    await expect(resultRow.locator('.tl-tray-row-status')).toHaveText('Done');
+    const completion = await resultRow.locator('.tl-tray-row-detail').innerText();
+
+    const expiredNowMs = await clock.advanceByMs(20_000);
+    const repeatedSnapshot = advanceWorkspaceGeneratedAtFixture(
+      initialSnapshot,
+      expiredNowMs
+    );
+    await tauri.setWorkspaceSnapshot(repeatedSnapshot);
+    await tauri.emitTauriEvent(TRAY_OPEN_EVENT, null);
+
+    await expect(counts).toHaveText('Live status unknown');
+    await expect(counts.locator('[data-live-counts="known"]')).toHaveCount(0);
+    await expect(workingRows).toHaveCount(0);
+    await expect(waitingRows).toHaveCount(0);
+    await expect(resultRow.locator('.tl-tray-row-status')).toHaveText('Done');
+    await expect(resultRow.locator('.tl-tray-row-detail')).toHaveText(completion);
+
+    const partiallyRefreshedSnapshot = parseWorkspaceSnapshot({
+      ...repeatedSnapshot,
+      native_samples: repeatedSnapshot.native_samples.map((sample) =>
+        sample.chat_identity.binding_id === CHAT_BETA_SAME_PROJECT_IDENTITY.binding_id
+          ? {
+              ...sample,
+              sequence: sample.sequence + 1,
+              observed_at_ms: expiredNowMs,
+              last_success_at_ms: expiredNowMs,
+            }
+          : sample
+      ),
+    });
+    await tauri.setWorkspaceSnapshot(partiallyRefreshedSnapshot);
+    await tauri.emitTauriEvent(TRAY_OPEN_EVENT, null);
+
+    await expect(counts.locator('[data-live-counts="partial"]')).toHaveText(
+      'Live status partial'
+    );
+    await expect(counts.locator('[data-live-counts="known"]')).toHaveText('1 needs you');
+    await expect(workingRows).toHaveCount(0);
+    await expect(waitingRows).toHaveCount(1);
+    await expect(resultRow.locator('.tl-tray-row-detail')).toHaveText(completion);
   });
 
   test('confirms a single transient rejection once without dropping 1 working / 1 needs you, withholds counts as unknown on sustained failure while retaining durable history, and distinguishes real fresh zero on recovery', async ({

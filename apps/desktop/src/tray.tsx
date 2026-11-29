@@ -149,6 +149,7 @@ export function TrayPopoverCard({
   onOpenChat,
 }: TrayPopoverCardProps) {
   const { status, workingCount, attentionCount, rows } = projection;
+  const liveCountsUnknown = workingCount === null && attentionCount === null;
   const subbar = resolveSubbarBanner(projection);
 
   return (
@@ -173,32 +174,37 @@ export function TrayPopoverCard({
             </span>
           ) : status === 'loading' ? (
             <span className="tl-tray-pill">Loading…</span>
-          ) : workingCount === null || attentionCount === null ? (
-            <span
-              className="tl-tray-pill"
-              data-tone="unknown"
-              data-live-counts="unknown"
-            >
-              {projection.headerStatusLabel}
-            </span>
           ) : (
             <>
-              <span
-                className="tl-tray-pill"
-                data-tone={workingCount > 0 ? 'working' : 'idle'}
-                data-live-counts="known"
-              >
-                {workingCount} working
-              </span>
-              <span
-                className="tl-tray-pill"
-                data-tone={attentionCount > 0 ? 'attention' : 'idle'}
-                data-live-counts="known"
-              >
-                {attentionCount === 1
-                  ? '1 needs you'
-                  : `${attentionCount} need you`}
-              </span>
+              {workingCount !== null ? (
+                <span
+                  className="tl-tray-pill"
+                  data-tone={workingCount > 0 ? 'working' : 'idle'}
+                  data-live-counts="known"
+                >
+                  {workingCount} working
+                </span>
+              ) : null}
+              {attentionCount !== null ? (
+                <span
+                  className="tl-tray-pill"
+                  data-tone={attentionCount > 0 ? 'attention' : 'idle'}
+                  data-live-counts="known"
+                >
+                  {attentionCount === 1
+                    ? '1 needs you'
+                    : `${attentionCount} need you`}
+                </span>
+              ) : null}
+              {liveCountsUnknown || projection.liveCountsPartial ? (
+                <span
+                  className="tl-tray-pill"
+                  data-tone="unknown"
+                  data-live-counts={liveCountsUnknown ? 'unknown' : 'partial'}
+                >
+                  {projection.headerStatusLabel}
+                </span>
+              ) : null}
             </>
           )}
         </div>
@@ -247,11 +253,11 @@ export function TrayPopoverCard({
             <div
               className="tl-tray-state-box"
               role="status"
-              data-live-counts="unknown"
+              data-live-counts={liveCountsUnknown ? 'unknown' : 'partial'}
             >
               <HelpCircle size={18} aria-hidden="true" />
               <Text size="2" weight="medium" style={{ color: '#f4f4f5' }}>
-                Live status unknown
+                {projection.headerStatusLabel}
               </Text>
               <Text size="1" style={{ color: '#b4b4bd' }}>
                 {projection.emptyMessage ??

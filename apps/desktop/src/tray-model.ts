@@ -36,6 +36,7 @@ import {
 } from './app-model.ts';
 import {
   buildChatWorkLivenessIndex,
+  hasObservedCurrentDoingWorkers,
   readWorkspaceChatWork,
   type ChatWorkItem,
   type ChatWorkLiveness,
@@ -178,6 +179,7 @@ export interface TrayProjection {
   headerStatusLabel: string;
   workingCount: number | null;
   attentionCount: number | null;
+  liveCountsPartial?: boolean;
   pendingAcceptanceCount: number;
   unavailableSourceCount: number;
   isStale: boolean;
@@ -2153,9 +2155,9 @@ export function projectMinimalTrayModel(
 
   const sources = normalizedSnapshot.observation.sources;
   const unavailableSourceCount = workspace.unavailableSourceCount;
-  const availableSourceCount = sources.filter(
-    (src) => src.availability === 'available'
-  ).length;
+  const availableSourceIds = new Set(
+    sources.filter((src) => src.availability === 'available').map((src) => src.id)
+  );
   const totalChatCount =
     workspace.activeChatCount + workspace.archivedChatCount;
   const referenceNowMs = workspace.referenceNowMs;
@@ -2168,7 +2170,7 @@ export function projectMinimalTrayModel(
   if (
     workspace.status === 'unavailable' ||
     sources.length === 0 ||
-    availableSourceCount === 0 ||
+    availableSourceIds.size === 0 ||
     (errorText !== null && totalChatCount === 0)
   ) {
     const firstUnavailableMsg = trimOrNull(
@@ -2277,14 +2279,35 @@ export function projectMinimalTrayModel(
   let workingCount = 0;
   let attentionCount = 0;
   let hasStaleCoworker = false;
+  let coworkerCoverageComplete =
+    errorText === null &&
+    unavailableSourceCount === 0 &&
+    normalizedSnapshot.bounds.native_samples_omitted === 0;
+  let workerCoverageComplete = coworkerCoverageComplete;
 
-  for (const [chatKey, liveness] of livenessIndex.entries()) {
-    if (liveness.identity === null) {
+  for (const [chatKey, meta] of chatMetaByKey) {
+    const liveness = livenessIndex.get(chatKey);
+    const sourceAvailable = availableSourceIds.has(meta.identity.source_id);
+    if (!liveness || !sourceAvailable) {
+      coworkerCoverageComplete = false;
+      workerCoverageComplete = false;
+    }
+    if (!liveness) {
       continue;
     }
-    const meta = chatMetaByKey.get(chatKey);
-    if (meta === undefined) {
-      continue;
+
+    const { coworker } = liveness;
+    if (
+      coworker.availability !== 'available' ||
+      coworker.freshness !== 'fresh' ||
+      coworker.activity === 'unknown'
+    ) {
+      coworkerCoverageComplete = false;
+    }
+    if (workerCoverageComplete) {
+      workerCoverageComplete =
+        liveness.workAvailable &&
+        hasObservedCurrentDoingWorkers(liveness);
     }
     const sample = nativeSampleByKey.get(chatKey) ?? null;
     if (
@@ -2295,7 +2318,7 @@ export function projectMinimalTrayModel(
       hasStaleCoworker = true;
     }
 
-    if (liveness.waitingForHuman) {
+    if (sourceAvailable && liveness.waitingForHuman) {
       attentionCount += 1;
       const updatedAtMs =
         sample?.last_success_at_ms ?? sample?.observed_at_ms ?? meta.updatedAtMs;
@@ -2328,7 +2351,7 @@ export function projectMinimalTrayModel(
       });
     }
 
-    if (liveness.workingAgentCount > 0) {
+    if (sourceAvailable && liveness.workingAgentCount > 0) {
       workingCount += liveness.workingAgentCount;
       for (const agent of liveness.agents) {
         if (!agent.working) {
@@ -2413,69 +2436,44 @@ export function projectMinimalTrayModel(
     ...sortRawCandidates(resultCandidates),
   ];
   const rows = buildTrayRowViews(orderedCandidates, referenceNowMs);
-  const liveCountsUnknown = errorText !== null;
+  // Positive observations survive incomplete coverage. Reporting zero requires
+  // coverage across all relevant chats and, for Working, current Worker attempts.
+  const workingCoverageComplete =
+    coworkerCoverageComplete && workerCoverageComplete;
+  const observedWorkingCount =
+    workingCount > 0 || workingCoverageComplete ? workingCount : null;
+  const observedAttentionCount =
+    attentionCount > 0 || coworkerCoverageComplete ? attentionCount : null;
+  const liveCountsUnknown =
+    observedWorkingCount === null && observedAttentionCount === null;
+  const liveCountsPartial =
+    !liveCountsUnknown && (!workingCoverageComplete || !coworkerCoverageComplete);
   const headerStatusLabel = liveCountsUnknown
     ? 'Live status unknown'
-    : formatTrayHeaderSummary(workingCount, attentionCount);
-  const isStale = liveCountsUnknown || workspace.isStale || hasStaleCoworker;
+    : liveCountsPartial
+      ? 'Live status partial'
+      : formatTrayHeaderSummary(workingCount, attentionCount);
+  const isStale = workspace.isStale || hasStaleCoworker;
   const sourceNotice = buildSourceFailureNotice(workspace.unavailableSources);
-
-  if (liveCountsUnknown) {
-    const unknownMessage =
-      lastObservedAgeLabel !== null
-        ? `Live status is unknown until a fresh refresh succeeds (last observed ${lastObservedAgeLabel}). Live chat indicators are withheld.`
-        : 'Live status is unknown until a fresh refresh succeeds. Live chat indicators are withheld.';
-    return {
-      status: rows.length > 0 ? 'ready' : 'empty',
-      headerStatusLabel,
-      workingCount: null,
-      attentionCount: null,
-      pendingAcceptanceCount: 0,
-      unavailableSourceCount,
-      isStale: true,
-      refreshError: errorText,
-      sourceNotice,
-      coworkerSummary: null,
-      rows,
-      historicalReceipts: [],
-      emptyMessage: rows.length > 0 ? null : unknownMessage,
-      unavailableReason: null,
-      lastObservedAtMs,
-      lastObservedAgeLabel,
-    };
-  }
-
-  if (rows.length === 0 && workingCount === 0 && attentionCount === 0) {
-    return {
-      status: 'empty',
-      headerStatusLabel,
-      workingCount: 0,
-      attentionCount: 0,
-      pendingAcceptanceCount: 0,
-      unavailableSourceCount,
-      isStale,
-      refreshError: errorText,
-      sourceNotice,
-      coworkerSummary: null,
-      rows: [],
-      historicalReceipts: [],
-      emptyMessage:
-        totalChatCount === 0
-          ? 'No chats recorded yet.'
-          : isStale
-            ? 'Live chat indicators are withheld until a fresh sample arrives.'
-            : 'No current human requests or working agents.',
-      unavailableReason: null,
-      lastObservedAtMs,
-      lastObservedAgeLabel,
-    };
+  let emptyMessage: string | null = null;
+  if (rows.length === 0) {
+    if (errorText !== null) {
+      emptyMessage = 'Live chat indicators are withheld until a refresh succeeds.';
+    } else if (liveCountsUnknown || liveCountsPartial) {
+      emptyMessage = 'Live chat indicators are withheld until a fresh sample arrives.';
+    } else {
+      emptyMessage = totalChatCount === 0
+        ? 'No chats recorded yet.'
+        : 'No current human requests or working agents.';
+    }
   }
 
   return {
-    status: 'ready',
+    status: rows.length > 0 ? 'ready' : 'empty',
     headerStatusLabel,
-    workingCount,
-    attentionCount,
+    workingCount: observedWorkingCount,
+    attentionCount: observedAttentionCount,
+    liveCountsPartial,
     pendingAcceptanceCount: 0,
     unavailableSourceCount,
     isStale,
@@ -2484,7 +2482,7 @@ export function projectMinimalTrayModel(
     coworkerSummary: null,
     rows,
     historicalReceipts: [],
-    emptyMessage: null,
+    emptyMessage,
     unavailableReason: null,
     lastObservedAtMs,
     lastObservedAgeLabel,
