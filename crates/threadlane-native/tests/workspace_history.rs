@@ -6900,6 +6900,59 @@ fn awaiting_approval_verified_current_published_plan_metadata_projects_bounded_n
         }
     }
 
+    // Fill the same binding with a history larger than the complete source read budget.
+    // The exact plans linked to the jobs must still be available, without touching this history.
+    {
+        let plan_store = PlanStore::open(&plans_dir).unwrap();
+        let mut task = sample_two_task_plan_dag().remove(0);
+        task.instruction = "a".repeat(65_536);
+        let tasks = (0..48)
+            .map(|idx| {
+                let mut task = task.clone();
+                task.id = format!("bulk-task-{idx}");
+                task
+            })
+            .collect::<Vec<_>>();
+        for expected in 0..3 {
+            plan_store
+                .change_at(
+                    expected,
+                    PlanChange::SaveDraft {
+                        plan_id: "unrelated-heavy-plan".into(),
+                        binding_id: BINDING_A.into(),
+                        profile_id: "profile-default".into(),
+                        profile_revision: 1,
+                        summary: "Unrelated historic plan".into(),
+                        tasks: tasks.clone(),
+                    },
+                    expected as i64,
+                )
+                .unwrap();
+        }
+        let path = plans_dir.join("plans.sqlite3");
+        assert!(fs::metadata(&path).unwrap().len() > 8 * 1024 * 1024);
+        // A full binding read would detect this fixture corruption and degrade the useful rows.
+        // A targeted observation has no reason to interpret this unrelated payload.
+        let db = rusqlite::Connection::open(path).unwrap();
+        assert_eq!(db.execute(
+            "UPDATE plan_revisions SET payload = x'0001' WHERE plan_id = 'unrelated-heavy-plan' AND revision = 1",
+            [],
+        ).unwrap(), 1);
+    }
+    let absent_authority = tmp.path().join("absent-authority");
+    let empty = read_scoped_workspace_job_histories(
+        &chat,
+        &WorkspaceHistoryStores::new(&plans_dir).with_authority_dir(&absent_authority),
+    )
+    .unwrap();
+    assert!(empty.jobs.is_empty());
+    assert!(
+        !empty.degraded,
+        "a zero-job binding never probes plan or authority evidence"
+    );
+    assert!(empty.diagnostics.is_empty());
+    assert!(!absent_authority.exists());
+
     let mut task_interfaces = BTreeMap::new();
     task_interfaces.insert(
         "task-prep".to_string(),

@@ -24,16 +24,19 @@ const APPLICATION_ID: u32 = u32::from_be_bytes(*b"TLPL");
 // Covers the field limits of 64 tasks, including worst-case JSON escaping.
 const MAX_ROW_BYTES: usize = 64 * 1024 * 1024;
 const PLAN_COLUMNS: &str =
-    "plan_id, binding_id, revision, CASE WHEN length(payload) <= ?1 THEN payload END";
+    "plan_id, binding_id, revision, status, CASE WHEN length(payload) <= ?1 THEN payload END";
 const PLAN_SCHEMA: &str = "
     CREATE TABLE plan_revisions (
         plan_id TEXT NOT NULL,
         binding_id TEXT NOT NULL,
         revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+        status TEXT NOT NULL CHECK (status IN ('draft','published','received','applied','superseded')),
         payload BLOB NOT NULL,
         PRIMARY KEY (plan_id, revision)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX plans_by_binding ON plan_revisions (binding_id, plan_id, revision);
+    CREATE INDEX published_plan_revisions ON plan_revisions (plan_id, revision)
+        WHERE status IN ('published','received','applied');
 ";
 
 impl From<LedgerError> for PlanError {
@@ -95,6 +98,12 @@ pub enum ObservedPlanRevision {
     Omitted,
 }
 
+enum PlanObservationKey {
+    Head,
+    Published,
+    Exact(u64),
+}
+
 impl IndexedPlanObserver {
     pub fn omitted(&self) -> bool {
         self.omitted
@@ -118,7 +127,11 @@ impl IndexedPlanObserver {
     }
 
     pub fn latest(&mut self, plan_id: &str) -> Result<ObservedPlanRevision, PlanError> {
-        self.read(plan_id, None)
+        self.read(plan_id, PlanObservationKey::Head)
+    }
+
+    pub fn latest_published(&mut self, plan_id: &str) -> Result<ObservedPlanRevision, PlanError> {
+        self.read(plan_id, PlanObservationKey::Published)
     }
 
     pub fn exact(
@@ -127,7 +140,7 @@ impl IndexedPlanObserver {
         revision: u64,
     ) -> Result<ObservedPlanRevision, PlanError> {
         validate_js_safe_revision("revision", revision)?;
-        self.read(plan_id, Some(revision))
+        self.read(plan_id, PlanObservationKey::Exact(revision))
     }
 
     fn next_plan_id(&self, after: &str) -> Result<Option<String>, PlanError> {
@@ -147,7 +160,7 @@ impl IndexedPlanObserver {
     fn read(
         &mut self,
         plan_id: &str,
-        revision: Option<u64>,
+        key: PlanObservationKey,
     ) -> Result<ObservedPlanRevision, PlanError> {
         validate_identifier("plan_id", plan_id)?;
         let Some(remaining) = self.remaining_reads.checked_sub(1) else {
@@ -155,20 +168,28 @@ impl IndexedPlanObserver {
             return Ok(ObservedPlanRevision::Omitted);
         };
         self.remaining_reads = remaining;
-        let query = if revision.is_some() {
-            "SELECT binding_id, revision, length(payload),
-                    CASE WHEN length(payload) <= ?1 THEN payload END
-             FROM plan_revisions WHERE plan_id = ?2 AND revision = ?3"
-        } else {
-            "SELECT binding_id, revision, length(payload),
-                    CASE WHEN length(payload) <= ?1 THEN payload END
-             FROM plan_revisions WHERE plan_id = ?2 ORDER BY revision DESC LIMIT 1"
+        let clause = match key {
+            PlanObservationKey::Head => "ORDER BY revision DESC LIMIT 1",
+            PlanObservationKey::Published => {
+                "AND status IN ('published','received','applied') ORDER BY revision DESC LIMIT 1"
+            }
+            PlanObservationKey::Exact(_) => "AND revision = ?3",
         };
-        let mut stmt = self.conn.prepare_cached(query).map_err(LedgerError::from)?;
+        let query = format!(
+            "SELECT binding_id, revision, status, length(payload),
+                    CASE WHEN length(payload) <= ?1 THEN payload END
+             FROM plan_revisions WHERE plan_id = ?2 {clause}"
+        );
+        let mut stmt = self
+            .conn
+            .prepare_cached(&query)
+            .map_err(LedgerError::from)?;
         let remaining_bytes = self.remaining_bytes.min(MAX_ROW_BYTES) as i64;
-        let mut rows = match revision {
-            Some(revision) => stmt.query(params![remaining_bytes, plan_id, revision]),
-            None => stmt.query(params![remaining_bytes, plan_id]),
+        let mut rows = match key {
+            PlanObservationKey::Exact(revision) => {
+                stmt.query(params![remaining_bytes, plan_id, revision])
+            }
+            _ => stmt.query(params![remaining_bytes, plan_id]),
         }
         .map_err(LedgerError::from)?;
         let Some(row) = rows.next().map_err(LedgerError::from)? else {
@@ -176,18 +197,19 @@ impl IndexedPlanObserver {
         };
         let binding_id: String = row.get(0).map_err(LedgerError::from)?;
         let revision: u64 = row.get(1).map_err(LedgerError::from)?;
-        let size: usize = row.get(2).map_err(LedgerError::from)?;
+        let status: String = row.get(2).map_err(LedgerError::from)?;
+        let size: usize = row.get(3).map_err(LedgerError::from)?;
         if size > MAX_ROW_BYTES {
             return Err(PlanError::CorruptStore(
                 "oversized indexed plan revision".into(),
             ));
         }
-        let ValueRef::Blob(payload) = row.get_ref(3).map_err(LedgerError::from)? else {
+        let ValueRef::Blob(payload) = row.get_ref(4).map_err(LedgerError::from)? else {
             self.omitted = true;
             return Ok(ObservedPlanRevision::Omitted);
         };
         self.remaining_bytes -= size;
-        let decoded = decode_indexed_revision(plan_id, &binding_id, revision, payload)?;
+        let decoded = decode_indexed_revision(plan_id, &binding_id, revision, &status, payload)?;
         validate_plan_revision(&decoded).map_err(|err| PlanError::CorruptStore(err.to_string()))?;
         Ok(ObservedPlanRevision::Found(decoded))
     }
@@ -236,7 +258,7 @@ impl PlanStore {
                     let conn =
                         indexed_ledger::open_index(&store.ledger_path, APPLICATION_ID, true)?;
                     conn.prepare(
-                        "SELECT plan_id, binding_id, revision, payload FROM plan_revisions",
+                        "SELECT plan_id, binding_id, revision, status, payload FROM plan_revisions",
                     )
                     .map_err(LedgerError::from)?;
                 }
@@ -610,12 +632,13 @@ fn read_indexed(
         let plan_id: String = row.get(0).map_err(LedgerError::from)?;
         let binding_id: String = row.get(1).map_err(LedgerError::from)?;
         let revision: u64 = row.get(2).map_err(LedgerError::from)?;
-        let ValueRef::Blob(payload) = row.get_ref(3).map_err(LedgerError::from)? else {
+        let status: String = row.get(3).map_err(LedgerError::from)?;
+        let ValueRef::Blob(payload) = row.get_ref(4).map_err(LedgerError::from)? else {
             return Err(PlanError::CorruptStore(
                 "invalid or oversized indexed plan revision".into(),
             ));
         };
-        let decoded = decode_indexed_revision(&plan_id, &binding_id, revision, payload)?;
+        let decoded = decode_indexed_revision(&plan_id, &binding_id, revision, &status, payload)?;
         ledger.revisions.push(decoded);
     }
     validate_and_normalize_ledger(&mut ledger)?;
@@ -626,6 +649,7 @@ fn decode_indexed_revision(
     plan_id: &str,
     binding_id: &str,
     revision: u64,
+    status: &str,
     payload: &[u8],
 ) -> Result<PlanRevision, PlanError> {
     let decoded: PlanRevision = serde_json::from_slice(payload)
@@ -634,7 +658,8 @@ fn decode_indexed_revision(
         decoded.plan_id.as_str(),
         decoded.binding_id.as_str(),
         decoded.revision,
-    ) != (plan_id, binding_id, revision)
+        decoded.status.as_str(),
+    ) != (plan_id, binding_id, revision, status)
     {
         return Err(PlanError::CorruptStore(
             "indexed plan revision key mismatch".into(),
@@ -652,13 +677,15 @@ fn write_indexed_revision(conn: &Connection, revision: &PlanRevision) -> Result<
         ));
     }
     conn.execute(
-        "INSERT INTO plan_revisions (plan_id, binding_id, revision, payload)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (plan_id, revision) DO UPDATE SET payload = excluded.payload",
+        "INSERT INTO plan_revisions (plan_id, binding_id, revision, status, payload)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (plan_id, revision) DO UPDATE
+             SET status = excluded.status, payload = excluded.payload",
         params![
             revision.plan_id,
             revision.binding_id,
             revision.revision,
+            revision.status.as_str(),
             payload
         ],
     )

@@ -146,3 +146,15 @@ multiple matching approval records before reading their payloads. Omitted
 records produce a partial-observation warning and cannot be displayed as an
 absent or uniquely verified approval. These budgets apply to desktop
 projection. The durable records remain available through scoped store reads.
+
+Workspace job history and closure verification also use targeted evidence
+reads. An empty Coworker ledger needs no plan or approval evidence. A nonempty
+ledger resolves the plan revisions and approval IDs referenced by its jobs
+and receipts. A published-head lookup uses its own indexed lifecycle key so
+a newer draft does not conceal a newer published revision. Legacy plan
+receipts require a unique same-target approval. Each source shares an
+8 MiB payload budget and 1,000 lookups per ledger in its workspace-history
+pass, including legacy receipt fallbacks. The preceding job projection and
+closure verification have their own fixed source budgets. A missing or
+omitted proof remains unverified and does not retire external-resolution
+attention.

@@ -117,6 +117,18 @@ pub enum ObservedApproval {
     Omitted,
 }
 
+/// A coherent opening of either authority ledger format for observation.
+#[doc(hidden)]
+pub enum AuthorityObservation {
+    Legacy(Vec<ApprovalRecord>),
+    Indexed(IndexedApprovalObserver),
+}
+
+enum ObservedApprovalKey<'a> {
+    Id(&'a str),
+    Target(&'a str, u64),
+}
+
 impl IndexedApprovalObserver {
     pub fn omitted(&self) -> bool {
         self.omitted
@@ -129,6 +141,15 @@ impl IndexedApprovalObserver {
     ) -> Result<ObservedApproval, AuthorityError> {
         validate_identifier("plan_id", plan_id)?;
         validate_revision("plan_revision", revision)?;
+        self.read(ObservedApprovalKey::Target(plan_id, revision))
+    }
+
+    pub fn by_id(&mut self, approval_id: &str) -> Result<ObservedApproval, AuthorityError> {
+        validate_identifier("approval_id", approval_id)?;
+        self.read(ObservedApprovalKey::Id(approval_id))
+    }
+
+    fn read(&mut self, key: ObservedApprovalKey<'_>) -> Result<ObservedApproval, AuthorityError> {
         let Some(remaining) = self.remaining_targets.checked_sub(1) else {
             self.omitted = true;
             return Ok(ObservedApproval::Omitted);
@@ -136,53 +157,61 @@ impl IndexedApprovalObserver {
         self.remaining_targets = remaining;
         let sql_err = |err: rusqlite::Error| map_ledger_error(&self.path, err.into());
         let tx = self.conn.transaction().map_err(sql_err)?;
-        let first_order = {
-            let mut statement = tx
-                .prepare_cached(
-                    "SELECT storage_order FROM approvals
-                 WHERE plan_id = ?1 AND plan_revision = ?2 ORDER BY storage_order LIMIT 2",
-                )
-                .map_err(sql_err)?;
-            let mut rows = statement
-                .query(params![plan_id, revision])
-                .map_err(sql_err)?;
-            let Some(row) = rows.next().map_err(sql_err)? else {
-                return Ok(ObservedApproval::Missing);
-            };
-            let first: i64 = row.get(0).map_err(sql_err)?;
-            if rows.next().map_err(sql_err)?.is_some() {
-                return Ok(ObservedApproval::Ambiguous);
+        let target_order = match key {
+            ObservedApprovalKey::Id(_) => None,
+            ObservedApprovalKey::Target(plan_id, revision) => {
+                let mut statement = tx
+                    .prepare_cached(
+                        "SELECT storage_order FROM approvals
+                     WHERE plan_id = ?1 AND plan_revision = ?2 ORDER BY storage_order LIMIT 2",
+                    )
+                    .map_err(sql_err)?;
+                let mut rows = statement
+                    .query(params![plan_id, revision])
+                    .map_err(sql_err)?;
+                let Some(row) = rows.next().map_err(sql_err)? else {
+                    return Ok(ObservedApproval::Missing);
+                };
+                let first: i64 = row.get(0).map_err(sql_err)?;
+                if rows.next().map_err(sql_err)?.is_some() {
+                    return Ok(ObservedApproval::Ambiguous);
+                }
+                Some(first)
             }
-            first
         };
-        let mut statement = tx
-            .prepare_cached(
-                "SELECT approval_id, subject_digest, binding_id, length(payload),
+        let column = if target_order.is_some() {
+            "storage_order"
+        } else {
+            "approval_id"
+        };
+        let query = format!(
+            "SELECT approval_id, subject_digest, binding_id, plan_id, plan_revision, length(payload),
                     CASE WHEN length(payload) <= ?2 THEN payload END
-             FROM approvals WHERE storage_order = ?1",
-            )
-            .map_err(sql_err)?;
+             FROM approvals WHERE {column} = ?1"
+        );
+        let mut statement = tx.prepare_cached(&query).map_err(sql_err)?;
         let budget = self.remaining_bytes.min(MAX_ROW_BYTES) as i64;
-        let mut rows = statement
-            .query(params![first_order, budget])
-            .map_err(sql_err)?;
-        let row = rows.next().map_err(sql_err)?.ok_or_else(|| {
-            map_ledger_error(
-                &self.path,
-                LedgerError::Format("indexed approval target disappeared".into()),
-            )
-        })?;
+        let mut rows = match key {
+            ObservedApprovalKey::Id(id) => statement.query(params![id, budget]),
+            ObservedApprovalKey::Target(_, _) => statement.query(params![target_order, budget]),
+        }
+        .map_err(sql_err)?;
+        let Some(row) = rows.next().map_err(sql_err)? else {
+            return Ok(ObservedApproval::Missing);
+        };
         let id: String = row.get(0).map_err(sql_err)?;
         let digest: String = row.get(1).map_err(sql_err)?;
         let binding_id: String = row.get(2).map_err(sql_err)?;
-        let size: usize = row.get(3).map_err(sql_err)?;
+        let plan_id: String = row.get(3).map_err(sql_err)?;
+        let revision: u64 = row.get(4).map_err(sql_err)?;
+        let size: usize = row.get(5).map_err(sql_err)?;
         if size > MAX_ROW_BYTES {
             return Err(map_ledger_error(
                 &self.path,
                 LedgerError::Format("oversized indexed approval record".into()),
             ));
         }
-        let ValueRef::Blob(payload) = row.get_ref(4).map_err(sql_err)? else {
+        let ValueRef::Blob(payload) = row.get_ref(6).map_err(sql_err)? else {
             self.omitted = true;
             return Ok(ObservedApproval::Omitted);
         };
@@ -192,7 +221,7 @@ impl IndexedApprovalObserver {
             &id,
             &digest,
             &binding_id,
-            plan_id,
+            &plan_id,
             revision,
             payload,
         )?;
@@ -723,15 +752,26 @@ impl AuthorityStore {
         ) {
             return Ok(None);
         }
-        let conn = indexed_ledger::open_index(&path, APPLICATION_ID, false)
-            .map_err(|err| map_ledger_error(&path, err))?;
-        Ok(Some(IndexedApprovalObserver {
-            conn,
-            path,
-            remaining_targets: max_targets,
-            remaining_bytes: max_bytes,
-            omitted: false,
-        }))
+        open_indexed_observer(path, max_targets, max_bytes).map(Some)
+    }
+
+    /// Opens a bounded observer or a single legacy snapshot from the observed ledger descriptor.
+    #[doc(hidden)]
+    pub fn observe_readonly_at(
+        dir: &Path,
+        max_targets: usize,
+        max_bytes: usize,
+    ) -> Result<AuthorityObservation, AuthorityError> {
+        let dir = validate_existing_private_authority_dir(dir)?;
+        let path = dir.join(APPROVALS_FILE_NAME);
+        match LedgerFile::open(&path).map_err(|err| map_ledger_error(&path, err))? {
+            LedgerFile::Missing => Ok(AuthorityObservation::Legacy(Vec::new())),
+            LedgerFile::Legacy(file) => Ok(AuthorityObservation::Legacy(
+                read_legacy(file, &path)?.approvals,
+            )),
+            LedgerFile::Indexed => open_indexed_observer(path, max_targets, max_bytes)
+                .map(AuthorityObservation::Indexed),
+        }
     }
 
     /// Reads a binding's approval records without creating or acquiring `authority.lock`.
@@ -1471,6 +1511,22 @@ impl AuthorityStore {
         validate_existing_private_authority_dir(&self.dir)?;
         AuthorityLedger::open(&self.approvals_path, writable)
     }
+}
+
+fn open_indexed_observer(
+    path: PathBuf,
+    max_targets: usize,
+    max_bytes: usize,
+) -> Result<IndexedApprovalObserver, AuthorityError> {
+    let conn = indexed_ledger::open_index(&path, APPLICATION_ID, false)
+        .map_err(|err| map_ledger_error(&path, err))?;
+    Ok(IndexedApprovalObserver {
+        conn,
+        path,
+        remaining_targets: max_targets,
+        remaining_bytes: max_bytes,
+        omitted: false,
+    })
 }
 
 enum AuthorityLedger {

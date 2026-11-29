@@ -60,6 +60,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use threadlane_authority::store::{AuthorityObservation, ObservedApproval};
 use threadlane_authority::{
     is_task_scope_contained_in_operator_allowlist, verify_approval_record_integrity,
     ApprovalRecord, AuthorityStore,
@@ -86,7 +87,10 @@ use threadlane_operations::{
     FinalCandidateClosureStore, FinalCandidateSubject, JobIntegrationIntentState,
 };
 use threadlane_workers::{resolve_model_target, WorkerProvider, WorkerRunStatus};
-use threadlane_workflow::{Difficulty, PlanRevision, PlanStore, ToolAdapter, WorkflowRole};
+use threadlane_workflow::{
+    Difficulty, ObservedPlanRevision, PlanError, PlanObservation, PlanRevision, PlanStore,
+    ToolAdapter, WorkflowRole,
+};
 
 use crate::coworker_driver::coworker_driver_dir;
 use crate::coworker_observation::CoworkerObservationExecutorSpec;
@@ -167,9 +171,9 @@ impl WorkspaceHistoryDiagnostic {
 pub struct WorkspaceHistoryStores<'a> {
     /// Existing private (`0700`) workflow/plans directory holding `coworker-workflow-*.json` and `coworker-controller-*.json`.
     pub plans_dir: &'a Path,
-    /// Optional already-opened [`PlanStore`] handle (inspected via `PlanStore::read_binding_readonly_at` without creating `plans.lock`).
+    /// Optional already-opened [`PlanStore`] handle (inspected without creating `plans.lock`).
     pub plan_store: Option<&'a PlanStore>,
-    /// Optional already-opened [`AuthorityStore`] handle (inspected via `AuthorityStore::read_binding_readonly_at` without creating `authority.lock`).
+    /// Optional already-opened [`AuthorityStore`] handle (inspected without creating `authority.lock`).
     pub authority_store: Option<&'a AuthorityStore>,
     /// Optional existing private (`0700`) authority directory when no [`AuthorityStore`] handle is held.
     pub authority_dir: Option<&'a Path>,
@@ -219,6 +223,50 @@ impl<'a> WorkspaceHistoryStores<'a> {
     }
 }
 
+const MAX_HISTORY_EVIDENCE_READS: usize = 1_000;
+const MAX_HISTORY_EVIDENCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Read-only plan and authority evidence shared across one observation source refresh.
+///
+/// Indexed reads spend a per-source record and serialized-byte budget. Legacy stores retain
+/// their bounded JSON parsers. This reader holds no writer locks and opens evidence lazily.
+pub struct WorkspaceHistoryReader<'a> {
+    stores: WorkspaceHistoryStores<'a>,
+    plans: Option<Result<PlanObservation, ()>>,
+    approvals: Option<Result<AuthorityObservation, AuthorityReadFailure>>,
+}
+
+impl<'a> WorkspaceHistoryReader<'a> {
+    /// Starts a new source-local evidence budget.
+    #[must_use]
+    pub const fn new(stores: WorkspaceHistoryStores<'a>) -> Self {
+        Self {
+            stores,
+            plans: None,
+            approvals: None,
+        }
+    }
+
+    /// Reads one verified chat's bounded history using the remaining source budget.
+    pub fn read_scoped(
+        &mut self,
+        identity: &WorkspaceChatIdentity,
+    ) -> Result<WorkspaceScopedHistoryRead, WorkspaceHistoryDiagnostic> {
+        let stores = self.stores;
+        read_scoped_with_evidence(identity, &stores, self)
+    }
+
+    /// Reads one legacy plan's bounded receipt history using the remaining source budget.
+    pub fn read_legacy_resolutions(
+        &mut self,
+        identity: &WorkspaceChatIdentity,
+        scope: &LegacyPlanObservationScope<'_>,
+    ) -> Result<VerifiedLegacyPlanExternalResolutions, WorkspaceHistoryDiagnostic> {
+        let stores = self.stores;
+        read_legacy_with_evidence(identity, &stores, scope, self)
+    }
+}
+
 /// Optional verified lineage and companion store records supplied to [`project_coworker_job_history`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceJobLineageContext {
@@ -262,6 +310,14 @@ pub struct WorkspaceScopedHistoryRead {
 pub fn read_scoped_workspace_job_histories(
     chat_identity: &WorkspaceChatIdentity,
     stores: &WorkspaceHistoryStores<'_>,
+) -> Result<WorkspaceScopedHistoryRead, WorkspaceHistoryDiagnostic> {
+    WorkspaceHistoryReader::new(*stores).read_scoped(chat_identity)
+}
+
+fn read_scoped_with_evidence(
+    chat_identity: &WorkspaceChatIdentity,
+    stores: &WorkspaceHistoryStores<'_>,
+    evidence: &mut WorkspaceHistoryReader<'_>,
 ) -> Result<WorkspaceScopedHistoryRead, WorkspaceHistoryDiagnostic> {
     validate_chat_identity_and_canonical_repo_on_disk(chat_identity)?;
 
@@ -331,6 +387,17 @@ pub fn read_scoped_workspace_job_histories(
         }
     }
 
+    if ledger.jobs.is_empty() {
+        return Ok(WorkspaceScopedHistoryRead {
+            chat_identity: chat_identity.clone(),
+            jobs: Vec::new(),
+            jobs_omitted: 0,
+            rejected_scope_count: 0,
+            degraded,
+            diagnostics,
+        });
+    }
+
     let policy_store = match ControllerPolicyStore::new(stores.plans_dir) {
         Ok(store) => Some(store),
         Err(_) => {
@@ -344,27 +411,41 @@ pub fn read_scoped_workspace_job_histories(
         }
     };
 
-    let mut plan_lookup_degraded = false;
-    let plan_snapshot = load_plan_revisions_readonly(
-        chat_identity,
-        stores,
-        &mut degraded,
-        &mut plan_lookup_degraded,
-        &mut diagnostics,
-    );
-    let authority_records_by_id = load_authority_records_readonly(
-        &chat_identity.binding_id,
-        stores,
-        &mut degraded,
-        &mut diagnostics,
-    );
+    let mut targets = HistoryEvidenceTargets::default();
+    let job_ids: BTreeSet<_> = ledger.jobs.iter().map(|job| &job.job_id).collect();
+    for job in &ledger.jobs {
+        if let Some(linkage) = &job.approval_linkage {
+            targets
+                .plan_revisions
+                .insert((&linkage.plan_id, linkage.plan_revision));
+            targets.approval_ids.insert(&linkage.approval_id);
+        } else if let Some(result) = &job.planning_result {
+            targets
+                .plan_revisions
+                .insert((&result.plan_id, result.plan_revision));
+            if job.phase == CoworkerJobPhase::AwaitingApproval {
+                targets.current_heads.insert(&result.plan_id);
+            }
+        }
+    }
+    for receipt in &ledger.external_resolutions {
+        if matches!(
+            &receipt.target,
+            ExternalResolutionTarget::Job { job_id } if job_ids.contains(job_id)
+        ) {
+            targets.include_receipt(receipt);
+        }
+    }
+    let plan_snapshot = evidence.read_plans(&chat_identity.binding_id, &targets, &mut diagnostics);
+    let authority = evidence.read_authority(&chat_identity.binding_id, &targets, &mut diagnostics);
+    let authority_records_by_id = authority.by_id.as_ref();
     let authority_store_configured =
         stores.authority_store.is_some() || stores.authority_dir.is_some();
     let authority_store_degraded = authority_store_configured && authority_records_by_id.is_none();
+    degraded |= plan_snapshot.incomplete || authority.incomplete || authority_store_degraded;
     let verified_sessions_root =
         verify_sessions_root_readonly(stores.sessions_dir, &mut degraded, &mut diagnostics);
     let all_approval_records: Vec<ApprovalRecord> = authority_records_by_id
-        .as_ref()
         .map(|records| records.values().cloned().collect())
         .unwrap_or_default();
     let all_plan_revisions: Vec<PlanRevision> =
@@ -416,19 +497,22 @@ pub fn read_scoped_workspace_job_histories(
                     .as_ref()
                     .map(|pr| (pr.plan_id.as_str(), pr.plan_revision))
             });
-        let plan_revision = target_plan_key.and_then(|(pid, rev)| {
-            plan_snapshot
-                .revisions_by_key
-                .get(&(pid.to_string(), rev))
-                .cloned()
-        });
+        let plan_revision = target_plan_key
+            .and_then(|(pid, rev)| plan_snapshot.revisions_by_key.get(&(pid.to_string(), rev)));
+
+        if target_plan_key.is_some() && plan_revision.is_none() && plan_snapshot.incomplete {
+            runtime_missing_or_degraded = true;
+        }
 
         let mut approval_record = None;
-        if let (Some(linkage), Some(records_map)) = (
-            job.approval_linkage.as_ref(),
-            authority_records_by_id.as_ref(),
-        ) {
-            let Some(found) = records_map.get(&linkage.approval_id) else {
+        if let (Some(linkage), Some(records_map)) =
+            (job.approval_linkage.as_ref(), authority_records_by_id)
+        {
+            if let Some(found) = records_map.get(&linkage.approval_id) {
+                approval_record = Some(found);
+            } else if authority.unverified_ids.contains(&linkage.approval_id) {
+                runtime_missing_or_degraded = true;
+            } else {
                 rejected_scope_count += 1;
                 diagnostics.push(WorkspaceHistoryDiagnostic::new(
                     WorkspaceHistoryDiagnosticKind::ApprovalVerificationFailed,
@@ -436,11 +520,10 @@ pub fn read_scoped_workspace_job_histories(
                     "Job approval_id was not found in the configured read-only authority store.",
                 ));
                 continue;
-            };
-            approval_record = Some(found.clone());
+            }
         }
 
-        if let (Some(sroot), Some(ref approval)) = (verified_sessions_root, &approval_record) {
+        if let (Some(sroot), Some(approval)) = (verified_sessions_root, approval_record) {
             inspect_session_manifest_readonly(
                 sroot,
                 approval,
@@ -454,8 +537,8 @@ pub fn read_scoped_workspace_job_histories(
             superseded_by_job_id: None,
             parent_job_id: None,
             follow_up_job_ids: Vec::new(),
-            plan_revision: plan_revision.clone(),
-            approval_record: approval_record.clone(),
+            plan_revision: plan_revision.cloned(),
+            approval_record: approval_record.cloned(),
             runtime_missing_or_degraded,
         };
 
@@ -487,7 +570,8 @@ pub fn read_scoped_workspace_job_histories(
             &plan_snapshot,
             &all_approval_records,
             &all_plan_revisions,
-            authority_records_by_id.as_ref(),
+            authority_records_by_id,
+            &authority.unverified_ids,
             authority_store_configured,
             policy_store.as_ref(),
             stores,
@@ -527,8 +611,8 @@ pub fn read_scoped_workspace_job_histories(
                 .get(job.job_id.as_str())
                 .cloned()
                 .unwrap_or_default(),
-            plan_revision: entry.plan_revision.clone(),
-            approval_record: entry.approval_record.clone(),
+            plan_revision: entry.plan_revision.cloned(),
+            approval_record: entry.approval_record.cloned(),
             runtime_missing_or_degraded: entry.runtime_missing_or_degraded,
         };
 
@@ -546,7 +630,7 @@ pub fn read_scoped_workspace_job_histories(
                 entry,
                 &lineage,
                 &plan_snapshot,
-                plan_lookup_degraded,
+                plan_snapshot.incomplete,
             )
         } else {
             None
@@ -557,7 +641,7 @@ pub fn read_scoped_workspace_job_histories(
                 stores,
                 policy_store: policy_store.as_ref(),
                 verified_sessions_root,
-                plan_lookup_degraded,
+                plan_lookup_degraded: plan_snapshot.incomplete,
                 authority_store_degraded,
             };
             match verify_historical_job_acceptance_readonly(
@@ -654,8 +738,8 @@ pub fn project_coworker_job_history(
 struct PrevalidatedScopedJob<'a> {
     job: &'a CoworkerJobRecord,
     runtime_opt: Option<ControllerJobRuntimeState>,
-    plan_revision: Option<PlanRevision>,
-    approval_record: Option<ApprovalRecord>,
+    plan_revision: Option<&'a PlanRevision>,
+    approval_record: Option<&'a ApprovalRecord>,
     runtime_missing_or_degraded: bool,
     external_resolutions: VerifiedExternalResolutionHistory,
 }
@@ -1057,6 +1141,7 @@ fn verify_scoped_external_resolutions_readonly(
     approval_records: &[ApprovalRecord],
     plan_revisions: &[PlanRevision],
     authority_records_by_id: Option<&BTreeMap<String, ApprovalRecord>>,
+    unverified_approval_ids: &BTreeSet<String>,
     authority_store_configured: bool,
     policy_store: Option<&ControllerPolicyStore>,
     stores: &WorkspaceHistoryStores<'_>,
@@ -1075,7 +1160,16 @@ fn verify_scoped_external_resolutions_readonly(
         }
 
         let mut projected = project_external_resolution_receipt(receipt);
-        let (applicability, verification_error) =
+        let (applicability, verification_error) = if (receipt.plan_id.is_some()
+            && plan_snapshot.incomplete)
+            || receipt
+                .approval_id
+                .as_ref()
+                .is_some_and(|id| unverified_approval_ids.contains(id))
+        {
+            (WorkspaceExternalResolutionApplicability::Unverified,
+                Some("Referenced plan or approval evidence could not be verified within observation bounds."))
+        } else {
             classify_external_resolution_applicability_readonly(
                 chat_identity,
                 job,
@@ -1090,7 +1184,8 @@ fn verify_scoped_external_resolutions_readonly(
                 policy_store,
                 stores,
                 verified_sessions_root,
-            );
+            )
+        };
         projected.applicability = applicability;
         if let Some(message) = verification_error {
             diagnostics.push(WorkspaceHistoryDiagnostic::new(
@@ -1169,6 +1264,15 @@ pub fn read_legacy_plan_external_resolutions_readonly(
     chat_identity: &WorkspaceChatIdentity,
     stores: &WorkspaceHistoryStores<'_>,
     scope: &LegacyPlanObservationScope<'_>,
+) -> Result<VerifiedLegacyPlanExternalResolutions, WorkspaceHistoryDiagnostic> {
+    WorkspaceHistoryReader::new(*stores).read_legacy_resolutions(chat_identity, scope)
+}
+
+fn read_legacy_with_evidence(
+    chat_identity: &WorkspaceChatIdentity,
+    stores: &WorkspaceHistoryStores<'_>,
+    scope: &LegacyPlanObservationScope<'_>,
+    evidence: &mut WorkspaceHistoryReader<'_>,
 ) -> Result<VerifiedLegacyPlanExternalResolutions, WorkspaceHistoryDiagnostic> {
     validate_chat_identity_and_canonical_repo_on_disk(chat_identity)?;
 
@@ -1253,30 +1357,35 @@ pub fn read_legacy_plan_external_resolutions_readonly(
     }
 
     let mut _degraded = false;
-    let mut _plan_lookup_degraded = false;
     let mut diagnostics = Vec::new();
-    let plan_snapshot = load_plan_revisions_readonly(
-        chat_identity,
-        stores,
-        &mut _degraded,
-        &mut _plan_lookup_degraded,
-        &mut diagnostics,
-    );
-    let authority_records_by_id = load_authority_records_readonly(
-        &chat_identity.binding_id,
-        stores,
-        &mut _degraded,
-        &mut diagnostics,
-    );
+    let mut targets = HistoryEvidenceTargets::default();
+    for receipt in &matching_receipts {
+        targets.include_receipt(receipt);
+        if let ExternalResolutionTarget::LegacyPlan {
+            plan_id,
+            plan_revision,
+        } = &receipt.target
+        {
+            targets
+                .plan_revisions
+                .insert((plan_id.as_str(), *plan_revision));
+            targets
+                .unique_approval_targets
+                .insert((plan_id.as_str(), *plan_revision));
+        }
+    }
+    // Legacy resolution requires a uniquely established target. Reading its claimed ID
+    // separately could hide an unexamined second approval for that target.
+    targets.approval_ids.clear();
+    let plan_snapshot = evidence.read_plans(&chat_identity.binding_id, &targets, &mut diagnostics);
+    let authority = evidence.read_authority(&chat_identity.binding_id, &targets, &mut diagnostics);
     let authority_store_configured =
         stores.authority_store.is_some() || stores.authority_dir.is_some();
     let verified_sessions_root =
         verify_sessions_root_readonly(stores.sessions_dir, &mut _degraded, &mut diagnostics);
     let policy_store = ControllerPolicyStore::new(stores.plans_dir).ok();
-    let approval_records: Vec<ApprovalRecord> = authority_records_by_id
-        .as_ref()
-        .map(|records| records.values().cloned().collect())
-        .unwrap_or_default();
+    let approval_records: Vec<ApprovalRecord> =
+        authority.by_id.unwrap_or_default().into_values().collect();
     let plan_revisions: Vec<PlanRevision> =
         plan_snapshot.revisions_by_key.values().cloned().collect();
 
@@ -1356,7 +1465,7 @@ fn classify_legacy_plan_external_resolution_applicability_readonly(
             Some(message),
         );
     }
-    if !plan_snapshot.loaded {
+    if !plan_snapshot.loaded || plan_snapshot.incomplete {
         return (
             WorkspaceExternalResolutionApplicability::Unverified,
             Some("Plan evidence is missing for legacy external resolution applicability."),
@@ -4750,114 +4859,276 @@ fn find_matching_controller_effect<'a>(
 }
 
 #[derive(Default)]
+struct HistoryEvidenceTargets<'a> {
+    plan_revisions: BTreeSet<(&'a str, u64)>,
+    current_heads: BTreeSet<&'a str>,
+    published_heads: BTreeSet<&'a str>,
+    approval_ids: BTreeSet<&'a str>,
+    unique_approval_targets: BTreeSet<(&'a str, u64)>,
+}
+
+impl<'a> HistoryEvidenceTargets<'a> {
+    fn include_receipt(&mut self, receipt: &'a ExternalResolutionReceipt) {
+        if let (Some(plan_id), Some(revision)) = (receipt.plan_id.as_deref(), receipt.plan_revision)
+        {
+            self.plan_revisions.insert((plan_id, revision));
+            self.published_heads.insert(plan_id);
+        }
+        if let Some(approval_id) = receipt.approval_id.as_deref() {
+            self.approval_ids.insert(approval_id);
+        }
+    }
+}
+
+#[derive(Default)]
 struct ReadOnlyPlanSnapshot {
     loaded: bool,
+    incomplete: bool,
     revisions_by_key: BTreeMap<(String, u64), PlanRevision>,
     latest_revision_by_plan: BTreeMap<String, u64>,
 }
 
-fn load_plan_revisions_readonly(
-    chat_identity: &WorkspaceChatIdentity,
-    stores: &WorkspaceHistoryStores<'_>,
-    degraded: &mut bool,
-    plan_lookup_degraded: &mut bool,
-    diagnostics: &mut Vec<WorkspaceHistoryDiagnostic>,
-) -> ReadOnlyPlanSnapshot {
-    let mut snapshot = ReadOnlyPlanSnapshot::default();
-    let plan_dir = stores.plan_store.map_or(stores.plans_dir, PlanStore::dir);
-    if stores.plan_store.is_none()
-        && matches!(
-            fs::symlink_metadata(plan_dir),
-            Err(ref err) if err.kind() == ErrorKind::NotFound
-        )
-    {
-        return snapshot;
+impl ReadOnlyPlanSnapshot {
+    fn insert(&mut self, binding_id: &str, plan: PlanRevision) {
+        if plan.binding_id == binding_id {
+            self.revisions_by_key
+                .insert((plan.plan_id.clone(), plan.revision), plan);
+        }
     }
 
-    match PlanStore::read_binding_readonly_at(plan_dir, &chat_identity.binding_id) {
-        Ok(revisions) => {
-            snapshot.loaded = true;
-            for rev in revisions {
-                let max_rev = snapshot
-                    .latest_revision_by_plan
-                    .entry(rev.plan_id.clone())
-                    .or_insert(rev.revision);
-                *max_rev = (*max_rev).max(rev.revision);
-                if rev.binding_id == chat_identity.binding_id {
-                    let key = (rev.plan_id.clone(), rev.revision);
-                    snapshot.revisions_by_key.insert(key, rev);
-                }
+    fn receive(
+        &mut self,
+        binding_id: &str,
+        result: Result<ObservedPlanRevision, PlanError>,
+    ) -> Option<(String, u64)> {
+        match result {
+            Ok(ObservedPlanRevision::Found(plan)) => {
+                let key = (plan.plan_id.clone(), plan.revision);
+                let own = plan.binding_id == binding_id;
+                self.insert(binding_id, plan);
+                own.then_some(key)
+            }
+            Ok(ObservedPlanRevision::Missing) => None,
+            Ok(ObservedPlanRevision::Omitted) | Err(_) => {
+                self.incomplete = true;
+                None
             }
         }
-        Err(_) => {
-            *degraded = true;
-            *plan_lookup_degraded = true;
+    }
+}
+
+enum AuthorityReadFailure {
+    Missing,
+    InvalidDirectory,
+    InvalidLedger,
+}
+
+#[derive(Default)]
+struct ReadOnlyAuthoritySnapshot {
+    by_id: Option<BTreeMap<String, ApprovalRecord>>,
+    unverified_ids: BTreeSet<String>,
+    incomplete: bool,
+}
+
+impl ReadOnlyAuthoritySnapshot {
+    fn insert(&mut self, binding_id: &str, record: ApprovalRecord) {
+        if record.binding_id == binding_id {
+            self.by_id
+                .get_or_insert_with(BTreeMap::new)
+                .insert(record.approval_id.clone(), record);
+        }
+    }
+}
+
+impl WorkspaceHistoryReader<'_> {
+    fn read_plans(
+        &mut self,
+        binding_id: &str,
+        targets: &HistoryEvidenceTargets<'_>,
+        diagnostics: &mut Vec<WorkspaceHistoryDiagnostic>,
+    ) -> ReadOnlyPlanSnapshot {
+        if targets.plan_revisions.is_empty() {
+            return ReadOnlyPlanSnapshot::default();
+        }
+        let plan_dir = self
+            .stores
+            .plan_store
+            .map_or(self.stores.plans_dir, PlanStore::dir);
+        let source = self.plans.get_or_insert_with(|| {
+            PlanStore::observe_readonly_at(
+                plan_dir,
+                MAX_HISTORY_EVIDENCE_READS,
+                MAX_HISTORY_EVIDENCE_BYTES,
+            )
+            .map_err(|_| ())
+        });
+        let mut snapshot = ReadOnlyPlanSnapshot::default();
+        match source {
+            Ok(PlanObservation::Legacy(revisions)) => {
+                snapshot.loaded = true;
+                for record in revisions.iter().filter(|rev| rev.binding_id == binding_id) {
+                    let id = record.plan_id.as_str();
+                    if targets.current_heads.contains(id) {
+                        snapshot
+                            .latest_revision_by_plan
+                            .insert(record.plan_id.clone(), record.revision);
+                    }
+                    if targets.plan_revisions.contains(&(id, record.revision))
+                        || (targets.published_heads.contains(id)
+                            && record.status.is_active_published())
+                    {
+                        snapshot.insert(binding_id, record.clone());
+                    }
+                }
+            }
+            Ok(PlanObservation::Indexed(reader)) => {
+                snapshot.loaded = true;
+                for &plan_id in &targets.current_heads {
+                    if let Some((id, rev)) = snapshot.receive(binding_id, reader.latest(plan_id)) {
+                        snapshot.latest_revision_by_plan.insert(id, rev);
+                    }
+                }
+                for &plan_id in &targets.published_heads {
+                    let already_read = snapshot
+                        .latest_revision_by_plan
+                        .get(plan_id)
+                        .and_then(|revision| {
+                            snapshot
+                                .revisions_by_key
+                                .get(&(plan_id.to_owned(), *revision))
+                        })
+                        .is_some_and(|head| head.status.is_active_published());
+                    if !already_read {
+                        snapshot.receive(binding_id, reader.latest_published(plan_id));
+                    }
+                }
+                for &(plan_id, revision) in &targets.plan_revisions {
+                    if !snapshot
+                        .revisions_by_key
+                        .contains_key(&(plan_id.to_owned(), revision))
+                    {
+                        snapshot.receive(binding_id, reader.exact(plan_id, revision));
+                    }
+                }
+            }
+            Err(()) => snapshot.incomplete = true,
+        }
+        if snapshot.incomplete {
             diagnostics.push(WorkspaceHistoryDiagnostic::new(
                 WorkspaceHistoryDiagnosticKind::PlanLookupDegraded,
                 None,
-                "PlanStore read-only snapshot failed validation; continuing without plan titles.",
+                "Referenced plan evidence is invalid or exceeds the workspace observation budget.",
             ));
         }
+        snapshot
     }
-    snapshot
-}
 
-fn load_authority_records_readonly(
-    binding_id: &str,
-    stores: &WorkspaceHistoryStores<'_>,
-    degraded: &mut bool,
-    diagnostics: &mut Vec<WorkspaceHistoryDiagnostic>,
-) -> Option<BTreeMap<String, ApprovalRecord>> {
-    let records_res = if let Some(auth_store) = stores.authority_store {
-        Some(AuthorityStore::read_binding_readonly_at(
-            auth_store.dir(),
-            binding_id,
-        ))
-    } else if let Some(auth_dir) = stores.authority_dir {
-        match fs::symlink_metadata(auth_dir) {
-            Ok(_) => Some(AuthorityStore::read_binding_readonly_at(
-                auth_dir, binding_id,
-            )),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                *degraded = true;
-                diagnostics.push(WorkspaceHistoryDiagnostic::new(
-                    WorkspaceHistoryDiagnosticKind::MissingStore,
-                    None,
-                    "Configured authority store directory is missing on disk.",
-                ));
-                return None;
+    fn read_authority(
+        &mut self,
+        binding_id: &str,
+        targets: &HistoryEvidenceTargets<'_>,
+        diagnostics: &mut Vec<WorkspaceHistoryDiagnostic>,
+    ) -> ReadOnlyAuthoritySnapshot {
+        let Some(dir) = self
+            .stores
+            .authority_store
+            .map(AuthorityStore::dir)
+            .or(self.stores.authority_dir)
+        else {
+            return ReadOnlyAuthoritySnapshot::default();
+        };
+        let source = self.approvals.get_or_insert_with(|| {
+            match fs::symlink_metadata(dir) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Err(AuthorityReadFailure::Missing)
+                }
+                Err(_) => return Err(AuthorityReadFailure::InvalidDirectory),
             }
-            Err(_) => {
-                *degraded = true;
-                diagnostics.push(WorkspaceHistoryDiagnostic::new(
-                    WorkspaceHistoryDiagnosticKind::DegradedStore,
-                    None,
-                    "Configured authority store directory could not be inspected read-only.",
-                ));
-                return None;
+            AuthorityStore::observe_readonly_at(
+                dir,
+                MAX_HISTORY_EVIDENCE_READS,
+                MAX_HISTORY_EVIDENCE_BYTES,
+            )
+            .map_err(|_| AuthorityReadFailure::InvalidLedger)
+        });
+        let mut snapshot = ReadOnlyAuthoritySnapshot::default();
+        match source {
+            Ok(AuthorityObservation::Legacy(records)) => {
+                snapshot.by_id = Some(BTreeMap::new());
+                for record in records
+                    .iter()
+                    .filter(|record| record.binding_id == binding_id)
+                {
+                    if targets.approval_ids.contains(record.approval_id.as_str())
+                        || targets
+                            .unique_approval_targets
+                            .contains(&(record.plan_id.as_str(), record.plan_revision))
+                    {
+                        snapshot.insert(binding_id, record.clone());
+                    }
+                }
+            }
+            Ok(AuthorityObservation::Indexed(reader)) => {
+                snapshot.by_id = Some(BTreeMap::new());
+                for &id in &targets.approval_ids {
+                    match reader.by_id(id) {
+                        Ok(ObservedApproval::Unique(record)) => {
+                            snapshot.insert(binding_id, *record)
+                        }
+                        Ok(ObservedApproval::Missing) => {}
+                        Ok(ObservedApproval::Omitted | ObservedApproval::Ambiguous) | Err(_) => {
+                            snapshot.incomplete = true;
+                            snapshot.unverified_ids.insert(id.to_owned());
+                        }
+                    }
+                }
+                for &(plan_id, revision) in &targets.unique_approval_targets {
+                    match reader.find(plan_id, revision) {
+                        Ok(ObservedApproval::Unique(record)) => {
+                            snapshot.insert(binding_id, *record)
+                        }
+                        Ok(ObservedApproval::Missing) => {}
+                        Ok(ObservedApproval::Ambiguous) => {
+                            diagnostics.push(WorkspaceHistoryDiagnostic::new(
+                                WorkspaceHistoryDiagnosticKind::ApprovalVerificationFailed,
+                                Some(plan_id),
+                                "More than one indexed approval matches the referenced plan revision.",
+                            ));
+                        }
+                        Ok(ObservedApproval::Omitted) | Err(_) => snapshot.incomplete = true,
+                    }
+                }
+            }
+            Err(AuthorityReadFailure::Missing | AuthorityReadFailure::InvalidDirectory) => {
+                snapshot.incomplete = true;
+                let (kind, message) = if matches!(source, Err(AuthorityReadFailure::Missing)) {
+                    (
+                        WorkspaceHistoryDiagnosticKind::MissingStore,
+                        "Configured authority store directory is missing on disk.",
+                    )
+                } else {
+                    (
+                        WorkspaceHistoryDiagnosticKind::DegradedStore,
+                        "Configured authority store directory could not be inspected read-only.",
+                    )
+                };
+                diagnostics.push(WorkspaceHistoryDiagnostic::new(kind, None, message));
+                return snapshot;
+            }
+            Err(AuthorityReadFailure::InvalidLedger) => {
+                snapshot.by_id = Some(BTreeMap::new());
+                snapshot.incomplete = true;
             }
         }
-    } else {
-        None
-    };
-
-    match records_res? {
-        Ok(records) => {
-            let mut by_id = BTreeMap::new();
-            for rec in records {
-                by_id.insert(rec.approval_id.clone(), rec);
-            }
-            Some(by_id)
-        }
-        Err(_) => {
-            *degraded = true;
+        if snapshot.incomplete {
             diagnostics.push(WorkspaceHistoryDiagnostic::new(
                 WorkspaceHistoryDiagnosticKind::DegradedStore,
                 None,
-                "Authority store read-only snapshot failed integrity validation.",
+                "Referenced approval evidence is invalid or exceeds the workspace observation budget.",
             ));
-            Some(BTreeMap::new())
         }
+        snapshot
     }
 }
 

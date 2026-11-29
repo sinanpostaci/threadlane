@@ -9,7 +9,7 @@ use threadlane_core::observation::{
     WorkspaceChatIdentity,
 };
 use threadlane_native::coworker_observation::{
-    is_coworker_workflow_operation, read_scoped_workspace_job_histories, WorkspaceHistoryStores,
+    is_coworker_workflow_operation, WorkspaceHistoryReader, WorkspaceHistoryStores,
     WorkspaceScopedHistoryRead,
 };
 use threadlane_native::coworker_workflow::{
@@ -103,6 +103,10 @@ pub(super) fn project_coworker_jobs_and_dedupe_plans(
         return;
     }
 
+    let history_stores = WorkspaceHistoryStores::new(&spec.plans_dir)
+        .with_authority_dir(&spec.authority_dir)
+        .with_sessions_dir(&spec.sessions_dir);
+    let mut history_reader = WorkspaceHistoryReader::new(history_stores);
     let policy_store = ControllerPolicyStore::new(&spec.plans_dir).ok();
     let mut seen_job_ids = BTreeSet::new();
     let mut conflicted_job_ids = BTreeSet::new();
@@ -119,6 +123,9 @@ pub(super) fn project_coworker_jobs_and_dedupe_plans(
     }
 
     for ledger in &ledgers {
+        // One signed four-part scope may own many completed jobs. Keep only its
+        // projected completion evidence for this binding during this refresh.
+        let mut closure_histories = BTreeMap::new();
         let controller_ledger_corrupt = inspect_controller_ledger_corrupt(
             &spec.plans_dir,
             policy_store.as_ref(),
@@ -154,6 +161,8 @@ pub(super) fn project_coworker_jobs_and_dedupe_plans(
                 core_states,
                 legacy_jobs,
                 worker_links,
+                &mut history_reader,
+                &mut closure_histories,
                 warnings,
             );
 
@@ -369,6 +378,8 @@ fn project_single_coworker_job(
     core_states: &[ReadonlyCoreStateSnapshot],
     legacy_jobs: &[ObservationJob],
     worker_links: &mut [WorkerObservationLink],
+    history_reader: &mut WorkspaceHistoryReader<'_>,
+    closure_histories: &mut BTreeMap<String, Option<WorkspaceScopedHistoryRead>>,
     warnings: &mut Vec<String>,
 ) -> ProjectedCoworkerJobOutcome {
     let title = sanitize_label_or_fallback(&job.work_brief.summary, &job.job_id);
@@ -587,7 +598,14 @@ fn project_single_coworker_job(
 
     let (has_active_job_lock, has_stale_unlocked_job_lock) = inspect_job_ownership_locks(spec, job);
     let job_completion_verified = job.phase == CoworkerJobPhase::Completed
-        && verify_job_closure_completion_proof(spec, job, runtime_state.as_ref());
+        && verify_job_closure_completion_proof(
+            spec,
+            job,
+            runtime_state.as_ref(),
+            history_reader,
+            closure_histories,
+            warnings,
+        );
 
     let task_list = build_observation_tasks(
         job,
@@ -1280,6 +1298,9 @@ fn verify_job_closure_completion_proof(
     spec: &SourceSpec,
     job: &CoworkerJobRecord,
     runtime_state: Option<&ControllerJobRuntimeState>,
+    history_reader: &mut WorkspaceHistoryReader<'_>,
+    closure_histories: &mut BTreeMap<String, Option<WorkspaceScopedHistoryRead>>,
+    warnings: &mut Vec<String>,
 ) -> bool {
     let Some(rt) = runtime_state else {
         return false;
@@ -1297,14 +1318,27 @@ fn verify_job_closure_completion_proof(
         return false;
     };
 
-    let stores = WorkspaceHistoryStores::new(&spec.plans_dir)
-        .with_authority_dir(&spec.authority_dir)
-        .with_sessions_dir(&spec.sessions_dir);
-    let Ok(scoped_read) = read_scoped_workspace_job_histories(&chat_identity, &stores) else {
+    let Some(scope_key) = chat_identity.canonical_key() else {
         return false;
     };
-
-    has_verified_scoped_job_completion_proof(&chat_identity, job, Some(rt), &scoped_read)
+    let scoped_read = closure_histories.entry(scope_key).or_insert_with(|| {
+        let mut scoped = history_reader.read_scoped(&chat_identity).ok()?;
+        if scoped.degraded {
+            push_unique_warning(
+                warnings,
+                "Some Coworker closure history could not be verified.",
+            );
+            return None;
+        }
+        scoped.diagnostics.clear();
+        scoped.jobs.retain(|job| {
+            job.acceptance_proof.status == WorkspaceAcceptanceStatus::VerifiedAccepted
+        });
+        Some(scoped)
+    });
+    scoped_read.as_ref().is_some_and(|scoped_read| {
+        has_verified_scoped_job_completion_proof(&chat_identity, job, Some(rt), scoped_read)
+    })
 }
 
 fn has_structural_closure_completion_preconditions(
@@ -2100,7 +2134,14 @@ mod completion_proof_tests {
             sample_completed_coworker_job(&repo_dir, "bnd_proof_1", thread_uuid);
 
         // 1. Missing runtime state (None) MUST fail completion proof and degrade job/task to Unknown.
-        assert!(!verify_job_closure_completion_proof(&spec, &job, None));
+        assert!(!verify_job_closure_completion_proof(
+            &spec,
+            &job,
+            None,
+            &mut WorkspaceHistoryReader::new(WorkspaceHistoryStores::new(&spec.plans_dir)),
+            &mut BTreeMap::new(),
+            &mut Vec::new(),
+        ));
         let mut warnings = Vec::new();
         let (state_none, approval_none, exec_none, rev_none, _) =
             evaluate_coworker_job_lifecycle(&job, None, false, false, false, false, &mut warnings);
@@ -2124,7 +2165,14 @@ mod completion_proof_tests {
         // MUST also fail completion proof.
         let rt = forged_runtime_state(&job.job_id, &"e".repeat(40), "cvd_forged_1");
         assert!(has_structural_closure_completion_preconditions(&job, &rt));
-        assert!(!verify_job_closure_completion_proof(&spec, &job, Some(&rt)));
+        assert!(!verify_job_closure_completion_proof(
+            &spec,
+            &job,
+            Some(&rt),
+            &mut WorkspaceHistoryReader::new(WorkspaceHistoryStores::new(&spec.plans_dir)),
+            &mut BTreeMap::new(),
+            &mut Vec::new(),
+        ));
 
         let chat_identity = WorkspaceChatIdentity::new(
             &source_id,

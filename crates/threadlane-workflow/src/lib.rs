@@ -45,6 +45,8 @@ pub use error::WorkflowError;
 pub use service::{
     deterministic_plan_id, ensure_mcp_response_budget, measure_mcp_response_bytes, ScopedWorkflow,
 };
+#[doc(hidden)]
+pub use threadlane_plans::store::{ObservedPlanRevision, PlanObservation};
 pub use threadlane_plans::{
     compile_plan_revision, preview_draft_compilation, CompiledPlan, DeliveryReceipt, PlanChange,
     PlanError, PlanRevision, PlanStatus, PlanStore, PlanTask,

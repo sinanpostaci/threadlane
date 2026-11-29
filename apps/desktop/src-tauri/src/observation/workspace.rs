@@ -31,9 +31,8 @@ use threadlane_core::observation::{
 use threadlane_core::MAX_WORKER_PATH_BYTES;
 use threadlane_host::ApprovedHostClient;
 use threadlane_native::coworker_observation::{
-    read_legacy_plan_external_resolutions_readonly, read_scoped_workspace_job_histories,
     LegacyPlanObservationScope, VerifiedLegacyPlanExternalResolutions, WorkspaceHistoryDiagnostic,
-    WorkspaceHistoryDiagnosticKind, WorkspaceHistoryStores,
+    WorkspaceHistoryDiagnosticKind, WorkspaceHistoryReader, WorkspaceHistoryStores,
 };
 use threadlane_native::coworker_workflow::{CoworkerBindingLedger, CoworkerJobRecord};
 use threadlane_native::decision_badge::{
@@ -786,6 +785,7 @@ fn project_single_source_workspace(
     let stores = WorkspaceHistoryStores::new(&spec.plans_dir)
         .with_authority_dir(&spec.authority_dir)
         .with_sessions_dir(&spec.sessions_dir);
+    let mut history_reader = WorkspaceHistoryReader::new(stores);
 
     let mut native_projected_job_ids: BTreeSet<String> = BTreeSet::new();
     let mut deduped_plan_ids: BTreeSet<String> = BTreeSet::new();
@@ -795,7 +795,7 @@ fn project_single_source_workspace(
     for (chat_key, identity) in &candidate_chats {
         register_verified_chat_lookup(identity, chats_by_source_binding_thread);
 
-        match read_scoped_workspace_job_histories(identity, &stores) {
+        match history_reader.read_scoped(identity) {
             Ok(scoped_read) => {
                 *job_histories_omitted =
                     job_histories_omitted.saturating_add(scoped_read.jobs_omitted);
@@ -902,8 +902,7 @@ fn project_single_source_workspace(
                     plan_revision,
                     task_ids: &legacy_task_ids,
                 };
-                match read_legacy_plan_external_resolutions_readonly(chat_identity, &stores, &scope)
-                {
+                match history_reader.read_legacy_resolutions(chat_identity, &scope) {
                     Ok(verified) => {
                         record_history_diagnostics(
                             source_id,
