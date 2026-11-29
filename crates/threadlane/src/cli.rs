@@ -173,6 +173,14 @@ pub enum Subcommands {
     /// its packaged JavaScript into the human conversation.
     ClosureTemplate,
 
+    /// Use opt-in read-only external conversation adapters.
+    #[cfg(target_os = "linux")]
+    ExternalClient {
+        /// Select an external client command.
+        #[command(subcommand)]
+        command: crate::external_clients::ExternalClientCommand,
+    },
+
     /// Print the versioned Threadlane MCP operating guide offline without network or supervisor access.
     Guide {
         /// Print the canonical ordinary Worker quickstart instead of the full operating guide.
@@ -340,6 +348,8 @@ pub async fn run_cli(cli: Cli) -> Result<(), Error> {
             println!("{}", serde_json::to_string_pretty(&notice)?);
             Ok(())
         }
+        #[cfg(target_os = "linux")]
+        Subcommands::ExternalClient { command } => crate::external_clients::run(command).await,
         Subcommands::Mcp { state_dir, binding } => {
             let scoped = ScopedClient::from_state_dir_lazy(&state_dir, binding)?;
             let server = ThreadlaneMcpServer::new(scoped);

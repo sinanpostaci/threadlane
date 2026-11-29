@@ -123,3 +123,7 @@ pub use workers::{
     DEPENDENCY_INPUT_SCHEMA_VERSION, MAX_DEPENDENCY_INPUT_BYTES, MAX_DEPENDENCY_PREDECESSORS,
     MAX_MAX_PARALLEL, MAX_WORKERS_CONFIG_FILE_BYTES, MAX_WORKER_PROFILES, MIN_MAX_PARALLEL,
 };
+
+#[cfg(target_os = "linux")]
+/// Opt-in OpenCode and Antigravity local conversation prototypes.
+pub mod external_clients;

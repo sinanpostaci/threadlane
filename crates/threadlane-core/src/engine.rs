@@ -192,7 +192,7 @@ impl Core {
         Self::load_binding_conn(&self.conn, &clean_id)
     }
 
-    /// Lists all configured bindings ordered by `binding_id`.
+    /// Lists the configured native Codex bindings in creation order.
     pub fn list_bindings(&self) -> Result<Vec<Binding>, CoreError> {
         Self::list_bindings_conn(&self.conn)
     }
@@ -200,7 +200,11 @@ impl Core {
     fn list_bindings_conn(conn: &Connection) -> Result<Vec<Binding>, CoreError> {
         let mut stmt = conn.prepare(
             "SELECT binding_id, thread_uuid, label, delivered_seq, acked_seq
-             FROM bindings
+             FROM bindings AS b
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM client_conversation_bindings_v1 AS external
+                 WHERE external.binding_id = b.binding_id
+             )
              ORDER BY rowid ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -1682,6 +1686,8 @@ impl Core {
             }
         }
 
+        crate::client_conversations::init_client_conversation_schema(tx)?;
+
         // Any wake-up claim that was in_flight when the previous owner exited has an
         // ambiguous external delivery state and must transition to `unknown` without
         // automatic retry, then reconcile against durable event acknowledgements.
@@ -2645,6 +2651,13 @@ impl Core {
         event_seq: u64,
     ) -> Result<(), CoreError> {
         let wakeup = Self::load_wakeup_tx(tx, binding_id)?;
+        // External bindings reuse core storage, with no Codex queue target.
+        if wakeup
+            .thread_uuid
+            .starts_with(crate::client_conversations::EXTERNAL_THREAD_PREFIX)
+        {
+            return Ok(());
+        }
         let next_status = match wakeup.status {
             WakeupStatus::Idle => WakeupStatus::Pending,
             other => other,

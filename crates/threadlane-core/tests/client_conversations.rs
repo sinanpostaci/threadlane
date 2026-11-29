@@ -1,0 +1,172 @@
+use threadlane_core::client_conversations::{
+    AntigravityHookEvent, AntigravityObservation, OpenCodeConversationKey,
+};
+use threadlane_core::{BacklogItemKind, Command, Core, NewBacklogItem, WakeupStatus};
+
+const CODEX: &str = "11111111-2222-4333-8444-555555555555";
+const AGY: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+fn key(instance: char, session_id: &str) -> OpenCodeConversationKey {
+    OpenCodeConversationKey {
+        instance: instance.to_string().repeat(64),
+        session_id: session_id.into(),
+        project: "/project".into(),
+    }
+}
+
+fn put_item(core: &mut Core, binding: &str, title: &str) -> String {
+    core.create_backlog_item(
+        binding,
+        "shared-command-key",
+        NewBacklogItem {
+            title: title.into(),
+            acceptance_condition: "Visible only in this chat".into(),
+            delivery_description: "Result for this chat".into(),
+            kind: BacklogItemKind::Coworker,
+        },
+        1000,
+    )
+    .unwrap()
+    .item_id
+}
+
+#[test]
+fn external_bindings_are_durable_and_dont_change_codex_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("control.sqlite");
+    let mut core = Core::open(&database).unwrap();
+    let codex = core.create_binding(CODEX, "Same title").unwrap();
+    let codex_item = put_item(&mut core, &codex.binding_id, "Codex backlog");
+    let doing = core
+        .start_backlog_item(&codex.binding_id, "start", &codex_item, 1, 2000)
+        .unwrap();
+    let done = core
+        .complete_backlog_item(
+            &codex.binding_id,
+            "complete",
+            &codex_item,
+            doing.revision,
+            "Completed",
+            "Evidence",
+            3000,
+        )
+        .unwrap();
+    let history = core
+        .list_backlog_history(&codex.binding_id, &codex_item, None, 10)
+        .unwrap();
+
+    let a = key('a', "ses_same");
+    let b = key('a', "ses_sibling");
+    let other_server = key('b', "ses_same");
+    let a_binding = core.enroll_opencode_conversation(&a).unwrap();
+    let b_binding = core.enroll_opencode_conversation(&b).unwrap();
+    let other_server_binding = core.enroll_opencode_conversation(&other_server).unwrap();
+    assert_ne!(a_binding, b_binding);
+    assert_ne!(a_binding, other_server_binding);
+    assert_eq!(core.enroll_opencode_conversation(&a).unwrap(), a_binding);
+    let a_item = put_item(&mut core, &a_binding, "OpenCode A");
+    let b_item = put_item(&mut core, &b_binding, "OpenCode B");
+    assert!(core.get_backlog_item(&a_binding, &b_item).is_err());
+    assert!(core
+        .get_backlog_item(&other_server_binding, &a_item)
+        .is_err());
+
+    let moved = OpenCodeConversationKey {
+        project: "/other".into(),
+        ..a.clone()
+    };
+    assert!(core.resolve_opencode_conversation(&moved).is_err());
+    assert!(core.enroll_opencode_conversation(&moved).is_err());
+    assert_eq!(core.list_bindings().unwrap(), vec![codex.clone()]);
+    assert_eq!(
+        core.get_or_create_binding(CODEX, "Changed label")
+            .unwrap()
+            .binding,
+        codex
+    );
+    drop(core);
+
+    let core = Core::open(&database).unwrap();
+    assert_eq!(
+        core.resolve_opencode_conversation(&a).unwrap(),
+        Some(a_binding.clone())
+    );
+    assert_eq!(
+        core.get_backlog_item(&a_binding, &a_item).unwrap().title,
+        "OpenCode A"
+    );
+    assert_eq!(
+        core.resolve_opencode_conversation(&key('a', "ses_fork"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        core.get_backlog_item(&codex.binding_id, &codex_item)
+            .unwrap(),
+        done
+    );
+    assert_eq!(
+        core.list_backlog_history(&codex.binding_id, &codex_item, None, 10)
+            .unwrap(),
+        history
+    );
+}
+
+#[test]
+fn app_observations_ignore_late_and_duplicate_events_and_cannot_create_bindings() {
+    let mut core = Core::open(":memory:").unwrap();
+    let mut observation = AntigravityObservation {
+        instance: "a".repeat(64),
+        conversation_id: AGY.into(),
+        project: "/project".into(),
+        process_ticks: 14,
+        observed_at_ms: 100,
+        event: AntigravityHookEvent::StopIdle,
+    };
+    assert!(core.record_antigravity_observation(&observation).unwrap());
+    assert!(!core.record_antigravity_observation(&observation).unwrap());
+    let saved = observation.clone();
+    observation.event = AntigravityHookEvent::SessionStart;
+    observation.observed_at_ms = 200;
+    observation.process_ticks -= 1;
+    assert!(!core.record_antigravity_observation(&observation).unwrap());
+    observation.project = "/moved".into();
+    observation.process_ticks += 2;
+    assert!(!core.record_antigravity_observation(&observation).unwrap());
+    assert!(core.antigravity_observations("/moved").unwrap().is_empty());
+    assert_eq!(
+        core.antigravity_observations("/project").unwrap(),
+        vec![saved]
+    );
+
+    observation.project = "/project".into();
+    assert!(core.record_antigravity_observation(&observation).unwrap());
+    observation.instance = "b".repeat(64);
+    assert!(core.record_antigravity_observation(&observation).unwrap());
+    assert_eq!(core.antigravity_observations("/project").unwrap().len(), 2);
+    assert!(core.list_bindings().unwrap().is_empty());
+}
+
+#[test]
+fn important_external_activity_cannot_queue_a_codex_wakeup() {
+    let mut core = Core::open(":memory:").unwrap();
+    let binding = core
+        .enroll_opencode_conversation(&key('a', "ses_A"))
+        .unwrap();
+    core.execute(
+        &binding,
+        Command::StartDemo {
+            command_key: "demo".into(),
+            instruction: "Fixture for important event".into(),
+            step_delay_ms: Some(500),
+            now_ms: 1000,
+        },
+    )
+    .unwrap();
+    assert_eq!(core.tick(1500).unwrap().emitted_events, 2);
+    assert_eq!(
+        core.get_wakeup(&binding).unwrap().status,
+        WakeupStatus::Idle
+    );
+    assert_eq!(core.claim_wakeup_for_binding(&binding, 1600).unwrap(), None);
+}

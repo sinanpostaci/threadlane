@@ -16,6 +16,8 @@ pub mod backlog;
 ///
 /// These methods are core integration helpers, not public scoped MCP tools.
 pub mod backlog_worker;
+/// Opt-in external chat bindings and App hook observations.
+pub mod client_conversations;
 mod engine;
 /// Domain and storage error types.
 pub mod error;

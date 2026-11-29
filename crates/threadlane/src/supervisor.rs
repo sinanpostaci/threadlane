@@ -940,7 +940,7 @@ fn validate_host_control_id(field: &'static str, value: &str) -> Result<(), Erro
 }
 
 fn build_router(state: Arc<SharedState>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route(
             "/v1/bindings",
             post(handle_create_binding).get(handle_list_bindings),
@@ -973,7 +973,18 @@ fn build_router(state: Arc<SharedState>) -> Router {
             OPERATOR_WORKER_BACKLOG_PATH,
             post(handle_operator_worker_backlog),
         )
-        .fallback(handle_fallback)
+        .fallback(handle_fallback);
+    #[cfg(target_os = "linux")]
+    let router = router
+        .route(
+            crate::external_clients::OPENCODE_BINDING_PATH,
+            post(handle_opencode_conversation),
+        )
+        .route(
+            crate::external_clients::ANTIGRAVITY_OBSERVATION_PATH,
+            post(handle_antigravity_observation),
+        );
+    router
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
 }
@@ -1124,6 +1135,63 @@ async fn handle_get_or_create_binding(
         StatusCode::OK
     };
     Ok((status, Json(outcome)))
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_opencode_conversation(
+    State(state): State<Arc<SharedState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<crate::external_clients::OpenCodeBindingResponse>, (StatusCode, Json<ApiError>)> {
+    use crate::external_clients::{OpenCodeBindingRequest, OpenCodeBindingResponse};
+
+    verify_bearer_auth(&headers, &state.token)?;
+    let request: OpenCodeBindingRequest = parse_json_body(body)?;
+    let mut access = state.acquire_for_request().await?;
+    let binding_id = if request.enroll {
+        state.ensure_not_stopping()?;
+        access
+            .core_mut()
+            .enroll_opencode_conversation(&request.key)
+            .map(Some)
+    } else {
+        access
+            .core_mut()
+            .resolve_opencode_conversation(&request.key)
+    }
+    .map_err(|err| map_core_error(&state, "OpenCode conversation resolution failed", err))?;
+    Ok(Json(OpenCodeBindingResponse { binding_id }))
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_antigravity_observation(
+    State(state): State<Arc<SharedState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<
+    Json<crate::external_clients::AntigravityObservationResponse>,
+    (StatusCode, Json<ApiError>),
+> {
+    use crate::external_clients::{AntigravityObservationRequest, AntigravityObservationResponse};
+
+    verify_bearer_auth(&headers, &state.token)?;
+    let request: AntigravityObservationRequest = parse_json_body(body)?;
+    let mut access = state.acquire_for_request().await?;
+    let response = match request {
+        AntigravityObservationRequest::Record { observation } => {
+            state.ensure_not_stopping()?;
+            access
+                .core_mut()
+                .record_antigravity_observation(&observation)
+                .map(|_| AntigravityObservationResponse::Recorded)
+        }
+        AntigravityObservationRequest::List { project } => access
+            .core_mut()
+            .antigravity_observations(&project)
+            .map(|entries| AntigravityObservationResponse::Observations { entries }),
+    }
+    .map_err(|err| map_core_error(&state, "Antigravity observation failed", err))?;
+    Ok(Json(response))
 }
 
 async fn handle_list_bindings(

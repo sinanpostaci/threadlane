@@ -1,0 +1,258 @@
+use std::path::Path;
+
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+
+use crate::engine::generate_id;
+use crate::limits::validate_bounded_text;
+use crate::{Core, CoreError};
+
+/// Stable conversation identity supplied by a verified, explicitly selected local adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenCodeConversationKey {
+    /// Digest of the local server's stable private data directory and configured endpoint.
+    pub instance: String,
+    /// OpenCode's session ID. It is never interpreted as a native Codex thread ID.
+    pub session_id: String,
+    /// Canonical absolute project directory confirmed against the OpenCode session.
+    pub project: String,
+}
+
+/// Identity for a bounded Antigravity App hook observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityObservation {
+    /// Digest identifying the current observed App process and its boot.
+    pub instance: String,
+    /// Conversation UUID reported by the hook.
+    pub conversation_id: String,
+    /// Canonical absolute project directory.
+    pub project: String,
+    /// Monotonic start time of the local hook process, in Linux clock ticks.
+    pub process_ticks: u64,
+    /// Wall-clock capture time in milliseconds since the Unix epoch.
+    pub observed_at_ms: u64,
+    /// Bounded lifecycle event. This is an observation, not persisted liveness.
+    pub event: AntigravityHookEvent,
+}
+
+/// Lifecycle events that the passive hook understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityHookEvent {
+    /// Session initialization hook.
+    SessionStart,
+    /// Model invocation is about to run.
+    PreInvocation,
+    /// Stop hook reports that all activity is idle.
+    StopIdle,
+    /// Stop hook reports that background activity remains.
+    StopBackground,
+}
+
+pub(crate) const EXTERNAL_THREAD_PREFIX: &str = "external:";
+
+pub(crate) fn init_client_conversation_schema(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS client_conversation_bindings_v1 (
+            client_kind TEXT NOT NULL CHECK (client_kind = 'opencode'),
+            instance TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            binding_id TEXT NOT NULL UNIQUE REFERENCES bindings(binding_id),
+            PRIMARY KEY (client_kind, instance, conversation_id)
+         );
+         CREATE TABLE IF NOT EXISTS antigravity_hook_observation_v1 (
+            instance TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            process_ticks INTEGER NOT NULL,
+            observed_at_ms INTEGER NOT NULL,
+            event TEXT NOT NULL,
+            PRIMARY KEY (instance, conversation_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_antigravity_hook_observation_project_v1
+            ON antigravity_hook_observation_v1 (project, observed_at_ms DESC);",
+    )?;
+    Ok(())
+}
+
+impl Core {
+    /// Looks up an external OpenCode binding after the trusted adapter verifies per-call identity.
+    /// A session moved to another project cannot read the original binding or enroll again.
+    pub fn resolve_opencode_conversation(
+        &self,
+        key: &OpenCodeConversationKey,
+    ) -> Result<Option<String>, CoreError> {
+        validate_opencode_key(key)?;
+        find_opencode_binding(&self.conn, key)
+    }
+
+    /// Explicit trusted-local enrollment. Atomically creates a new logical binding and mapping.
+    /// The native thread column carries a non-Codex sentinel and never receives the external ID.
+    pub fn enroll_opencode_conversation(
+        &mut self,
+        key: &OpenCodeConversationKey,
+    ) -> Result<String, CoreError> {
+        validate_opencode_key(key)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(binding_id) = find_opencode_binding(&tx, key)? {
+            return Ok(binding_id);
+        }
+        let binding_id = generate_id("bnd");
+        let sentinel = format!("{EXTERNAL_THREAD_PREFIX}{binding_id}");
+        tx.execute(
+            "INSERT INTO bindings (binding_id, thread_uuid, label) VALUES (?1, ?2, 'OpenCode')",
+            params![binding_id, sentinel],
+        )?;
+        tx.execute(
+            "INSERT INTO wakeups (
+                binding_id, thread_uuid, status, latest_important_seq, covered_up_to_seq,
+                coalesced_count, attempt_count
+             ) VALUES (?1, ?2, 'idle', 0, 0, 0, 0)",
+            params![binding_id, sentinel],
+        )?;
+        tx.execute(
+            "INSERT INTO client_conversation_bindings_v1 (
+                client_kind, instance, conversation_id, project, binding_id
+             ) VALUES ('opencode', ?1, ?2, ?3, ?4)",
+            params![key.instance, key.session_id, key.project, binding_id],
+        )?;
+        tx.commit()?;
+        Ok(binding_id)
+    }
+
+    /// Retrieves a bounded page of recent passive observations for the selected project.
+    pub fn antigravity_observations(
+        &self,
+        project: &str,
+    ) -> Result<Vec<AntigravityObservation>, CoreError> {
+        validate_project(project)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT instance, conversation_id, process_ticks, observed_at_ms, event
+             FROM antigravity_hook_observation_v1 WHERE project = ?1
+             ORDER BY observed_at_ms DESC, rowid DESC LIMIT 50",
+        )?;
+        let mut rows = stmt.query([project])?;
+        let mut observations = Vec::new();
+        while let Some(row) = rows.next()? {
+            let event: String = row.get(4)?;
+            observations.push(AntigravityObservation {
+                instance: row.get(0)?,
+                conversation_id: row.get(1)?,
+                project: project.to_owned(),
+                process_ticks: row.get(2)?,
+                observed_at_ms: row.get(3)?,
+                event: serde_json::from_str(&event)?,
+            });
+        }
+        Ok(observations)
+    }
+
+    /// Stores the last processed App hook observation for an exact instance and conversation.
+    /// Duplicate and late invocations are ignored. An ambiguous context never replaces one recorded
+    /// for another project.
+    pub fn record_antigravity_observation(
+        &mut self,
+        observation: &AntigravityObservation,
+    ) -> Result<bool, CoreError> {
+        validate_instance(&observation.instance)?;
+        validate_project(&observation.project)?;
+        let id = uuid::Uuid::parse_str(&observation.conversation_id)
+            .map_err(|_| invalid("conversation_id", "expected a canonical non-nil UUID"))?;
+        if id.is_nil() || id.to_string() != observation.conversation_id {
+            return Err(invalid(
+                "conversation_id",
+                "expected a canonical non-nil UUID",
+            ));
+        }
+        let json_event = serde_json::to_string(&observation.event)?;
+        let updated = self.conn.execute(
+            "INSERT INTO antigravity_hook_observation_v1 (
+                instance, conversation_id, project, process_ticks, observed_at_ms, event
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (instance, conversation_id) DO UPDATE SET
+                process_ticks = excluded.process_ticks,
+                observed_at_ms = excluded.observed_at_ms,
+                event = excluded.event
+             WHERE antigravity_hook_observation_v1.project = excluded.project
+             AND antigravity_hook_observation_v1.process_ticks < excluded.process_ticks",
+            params![
+                observation.instance,
+                observation.conversation_id,
+                observation.project,
+                observation.process_ticks,
+                observation.observed_at_ms,
+                json_event
+            ],
+        )?;
+        Ok(updated == 1)
+    }
+}
+
+fn find_opencode_binding(
+    conn: &rusqlite::Connection,
+    key: &OpenCodeConversationKey,
+) -> Result<Option<String>, CoreError> {
+    let stored = conn
+        .query_row(
+            "SELECT binding_id, project FROM client_conversation_bindings_v1
+             WHERE client_kind = 'opencode' AND instance = ?1 AND conversation_id = ?2",
+            params![key.instance, key.session_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    match stored {
+        Some((binding_id, project)) if project == key.project => Ok(Some(binding_id)),
+        Some(_) => Err(invalid(
+            "project",
+            "conversation is enrolled in another project",
+        )),
+        None => Ok(None),
+    }
+}
+
+fn validate_opencode_key(key: &OpenCodeConversationKey) -> Result<(), CoreError> {
+    validate_instance(&key.instance)?;
+    validate_project(&key.project)?;
+    if !valid_opencode_session(&key.session_id) {
+        return Err(invalid("session_id", "expected an OpenCode session ID"));
+    }
+    Ok(())
+}
+
+/// Whether a bounded string has the OpenCode session ID shape.
+pub fn valid_opencode_session(value: &str) -> bool {
+    value.strip_prefix("ses_").is_some_and(|suffix| {
+        (1..=100).contains(&suffix.len()) && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn validate_instance(value: &str) -> Result<(), CoreError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(invalid("instance", "expected a lowercase SHA-256 digest"));
+    }
+    Ok(())
+}
+
+fn validate_project(value: &str) -> Result<(), CoreError> {
+    validate_bounded_text("project", value, 4096)?;
+    if !Path::new(value).is_absolute() {
+        return Err(invalid("project", "expected an absolute project directory"));
+    }
+    Ok(())
+}
+
+fn invalid(field: &'static str, reason: &str) -> CoreError {
+    CoreError::Validation {
+        field,
+        reason: reason.to_string(),
+    }
+}

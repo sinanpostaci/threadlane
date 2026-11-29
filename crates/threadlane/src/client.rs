@@ -149,6 +149,32 @@ impl SupervisorClient {
             .await
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn opencode_conversation(
+        &self,
+        request: &crate::external_clients::OpenCodeBindingRequest,
+    ) -> Result<crate::external_clients::OpenCodeBindingResponse, Error> {
+        self.send_json(
+            Method::POST,
+            crate::external_clients::OPENCODE_BINDING_PATH,
+            Some(request),
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn antigravity_observation(
+        &self,
+        request: &crate::external_clients::AntigravityObservationRequest,
+    ) -> Result<crate::external_clients::AntigravityObservationResponse, Error> {
+        self.send_json(
+            Method::POST,
+            crate::external_clients::ANTIGRAVITY_OBSERVATION_PATH,
+            Some(request),
+        )
+        .await
+    }
+
     /// Executes one trusted-local operator Worker backlog storage/control operation.
     ///
     /// Uses the same private loopback descriptor/token trust as
