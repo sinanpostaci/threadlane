@@ -1,4 +1,5 @@
 import './workspace-panels.css';
+import { WorkerReviewProgress } from './worker-review-progress.tsx';
 import { DecisionBadge } from './decision-badge.tsx';
 
 // Workspace panels are retained for compatibility; the selected-chat surface
@@ -4037,6 +4038,16 @@ export function WorkspaceChatWorkSurface({
                     {event.title.trim().length > 0 ? event.title : 'Untitled backlog item'}
                     <DecisionBadge badge={event.decisionBadge} placement="stream" />
                   </p>
+                  {execution?.reviewScope && selection.identity &&
+                    (execution.statusKey === 'checking' || execution.statusKey === 'completed') ? (
+                      <WorkerReviewProgress
+                        key={JSON.stringify([execution.key, execution.reviewScope.approvalId, execution.reviewScope.taskId])}
+                        chat={selection.identity}
+                        execution={execution}
+                        scope={execution.reviewScope}
+                        snapshotAt={snapshot?.generated_at_ms ?? null}
+                      />
+                    ) : null}
                   {note !== null ? <p className="tl-cw-event-note">{note}</p> : null}
                   {execution !== null && executionFooter !== null ? (
                     <div
@@ -4145,7 +4156,7 @@ export function WorkspaceChatWorkSurface({
                   <div className="tl-cw-empty-copy">
                     <strong className="tl-cw-empty-title">Open a Codex project chat</strong>
                     <span>
-                      Threadlane is connected and ready. Open a project chat in Codex to start tracking work here.
+                      In your project chat, ask <code>Use $threadlane to track a task in this chat: check the project README.</code>
                     </span>
                   </div>
                   {onOpenCodexSettings ? (

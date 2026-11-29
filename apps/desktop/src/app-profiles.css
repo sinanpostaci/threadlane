@@ -6,7 +6,7 @@
   max-width: 780px;
   min-width: 0;
   margin: 0 auto;
-  color: #ececef;
+  color: var(--gray-12);
 }
 
 .tl-profiles *,
@@ -68,34 +68,34 @@
   font-size: 11px;
   font-weight: 500;
   line-height: 1.35;
-  background: #232328;
-  color: #d4d4d8;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--gray-4);
+  color: var(--gray-12);
+  border: 1px solid var(--gray-6);
   white-space: nowrap;
   max-width: 100%;
 }
 
 .tl-profiles-pill[data-tone="working"] {
-  color: #f4f4f5;
-  border-color: rgba(255, 255, 255, 0.18);
+  color: var(--gray-12);
+  border-color: var(--gray-7);
 }
 
 .tl-profiles-pill[data-tone="attention"] {
-  color: #fcd34d;
-  background: rgba(245, 158, 11, 0.12);
-  border-color: rgba(245, 158, 11, 0.28);
+  color: var(--amber-12);
+  background: var(--amber-3);
+  border-color: var(--amber-7);
 }
 
 .tl-profiles-pill[data-tone="danger"] {
-  color: #fca5a5;
-  background: rgba(239, 68, 68, 0.12);
-  border-color: rgba(239, 68, 68, 0.28);
+  color: var(--red-12);
+  background: var(--red-3);
+  border-color: var(--red-7);
 }
 
 .tl-profiles-pill[data-tone="success"] {
-  color: #86efac;
-  background: rgba(34, 197, 94, 0.1);
-  border-color: rgba(34, 197, 94, 0.24);
+  color: var(--green-12);
+  background: var(--green-3);
+  border-color: var(--green-7);
 }
 
 /* Callout bars for actual errors, conflicts, and confirmations */
@@ -106,22 +106,22 @@
   gap: 12px;
   padding: 12px;
   border-radius: 8px;
-  background: #1d1d21;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--gray-3);
+  border: 1px solid var(--gray-6);
   flex-wrap: wrap;
   min-width: 0;
 }
 
 .tl-profiles-callout[data-tone="warn"] {
-  border-color: rgba(245, 158, 11, 0.32);
+  border-color: var(--amber-7);
 }
 
 .tl-profiles-callout[data-tone="danger"] {
-  border-color: rgba(239, 68, 68, 0.34);
+  border-color: var(--red-7);
 }
 
 .tl-profiles-callout[data-tone="success"] {
-  border-color: rgba(34, 197, 94, 0.28);
+  border-color: var(--green-7);
 }
 
 .tl-profiles-callout-copy {
@@ -143,9 +143,9 @@
 .tl-profiles-list-table {
   display: flex;
   flex-direction: column;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--gray-6);
   border-radius: 8px;
-  background: #1b1b1f;
+  background: var(--gray-2);
   overflow: hidden;
   min-width: 0;
 }
@@ -159,7 +159,7 @@
   gap: 10px;
   padding: 10px 12px;
   border: 0;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  border-bottom: 1px solid var(--gray-6);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -174,11 +174,11 @@
 }
 
 .tl-profiles-role-row-btn:hover:not(:disabled) {
-  background: #212126;
+  background: var(--gray-4);
 }
 
 .tl-profiles-role-row-btn[aria-pressed="true"] {
-  background: #26262c;
+  background: var(--gray-5);
 }
 
 .tl-profiles-role-row-btn:disabled {
@@ -190,8 +190,8 @@
 .tl-profiles-editor-box {
   padding: 12px 14px;
   border-radius: 8px;
-  background: #1b1b1f;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--gray-2);
+  border: 1px solid var(--gray-6);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -208,8 +208,8 @@
 .tl-profiles-readiness-card {
   padding: 10px 12px;
   border-radius: 7px;
-  background: #161619;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--gray-3);
+  border: 1px solid var(--gray-6);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -229,7 +229,7 @@
   display: block;
   font-size: 11px;
   font-weight: 500;
-  color: #a1a1aa;
+  color: var(--gray-11);
   margin-bottom: 4px;
 }
 
@@ -238,15 +238,15 @@
   min-height: 40px;
   padding: 8px 10px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: #141417;
-  color: #f4f4f5;
+  border: 1px solid var(--gray-6);
+  background: var(--gray-1);
+  color: var(--gray-12);
   font: inherit;
   font-size: 13px;
 }
 
 .tl-profiles-text-input:focus-visible {
-  outline: 2px solid rgba(255, 255, 255, 0.28);
+  outline: 2px solid var(--accent-9);
   outline-offset: 1px;
 }
 
@@ -271,8 +271,8 @@
 .tl-profiles-override-card {
   padding: 10px 12px;
   border-radius: 7px;
-  background: #161619;
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: var(--gray-3);
+  border: 1px solid var(--gray-6);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -280,8 +280,8 @@
 }
 
 .tl-profiles-override-card[data-overridden="true"] {
-  border-color: rgba(255, 255, 255, 0.16);
-  background: #19191e;
+  border-color: var(--gray-7);
+  background: var(--gray-3);
 }
 
 .tl-profiles-override-accordion {
@@ -308,11 +308,11 @@
 }
 
 .tl-profiles-override-accordion-trigger:hover:not(:disabled) {
-  background: #1f1f24;
+  background: var(--gray-4);
 }
 
 .tl-profiles-override-accordion-trigger:focus-visible {
-  outline: 2px solid rgba(255, 255, 255, 0.28);
+  outline: 2px solid var(--accent-9);
   outline-offset: -2px;
 }
 
@@ -335,7 +335,7 @@
   flex-direction: column;
   gap: 8px;
   padding: 10px 12px 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  border-top: 1px solid var(--gray-6);
 }
 
 .tl-profiles-override-head {
@@ -361,14 +361,14 @@
   flex-direction: column;
   gap: 3px;
   font-size: 12px;
-  color: #fca5a5;
+  color: var(--red-12);
 }
 
 .tl-profiles-empty-box {
   padding: 16px;
   border-radius: 8px;
-  border: 1px dashed rgba(255, 255, 255, 0.14);
-  background: #18181b;
+  border: 1px dashed var(--gray-7);
+  background: var(--gray-2);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -384,4 +384,20 @@
   .tl-profiles-readiness-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+dialog.tl-profiles-callout {
+  color: var(--gray-12);
+  width: min(32rem, calc(100% - 2rem));
+  max-height: calc(100% - 2rem);
+  margin: auto;
+  overflow: auto;
+}
+
+dialog.tl-profiles-callout::backdrop {
+  background: var(--black-a8);
+}
+
+dialog.tl-profiles-callout:not([open]) {
+  display: none;
 }

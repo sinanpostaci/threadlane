@@ -308,7 +308,7 @@ export function TrayPopoverCard({
                   data-tone={row.tone}
                   data-category={row.category}
                   disabled={openingChat}
-                  aria-label={`Open ${row.chatLabel} in Codex`}
+                  aria-label={`${row.statusLabel} · Open ${row.chatLabel} in Codex`}
                   onClick={() => onOpenChat(target)}
                 >
                   {content}

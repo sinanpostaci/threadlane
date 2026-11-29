@@ -106,3 +106,15 @@ cover failures before rename and during directory open/sync after replacement,
 including preservation of visible contents and private permissions. They do not
 simulate physical power loss or guarantee the durability of the last unflushed
 worker file edits.
+
+### Observing a pending acceptance
+
+In the conversation, expand **Coworker · Check delivery** on the Worker event
+to see its finish, terminal ACK verification, physical delivery evidence,
+acceptance request, and durable Done timestamps. After completion the same
+details appear under **Review timings**. Each interval is shown only when both
+adjacent timestamps are available in order. A missing historical observation
+appears as **Not recorded**. Native delivery evidence records when the
+hash-checked read became available. A project-specific test run can finish
+later. The Coworker still evaluates the actual delivery and its acceptance
+criteria before requesting Done. Opening the details performs a local read.

@@ -1323,6 +1323,29 @@ async fn qualify_review_source(correction: bool) {
     // It cannot set the server's callable, argument contract, or a decision, and it has a
     // different content ID from the real persisted read. This is not a new inspection.
     let original_read = store.read(&read_id).unwrap();
+    let timing_key = crate::ordinary_review::ReviewTimingKey {
+        binding_id: original_read.scope.binding_id.clone(),
+        thread_id: original_read.scope.thread_id.clone(),
+        project_root: original_read
+            .scope
+            .origin
+            .project_root
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        item_id: item_id.clone(),
+        execution_ref: execution.execution_ref.clone(),
+        approval_id: approval.approval_id.clone(),
+        task_id: original_read.scope.task_id.clone(),
+    };
+    let timing = || {
+        crate::ordinary_review::read_review_timing(&fixture.state_dir, &timing_key)
+            .expect("selected attempt timing exists")
+    };
+    let ready_timing = timing();
+    assert!(ready_timing.ack_verified_at_ms.is_some());
+    assert!(ready_timing.evidence_ready_at_ms >= ready_timing.ack_verified_at_ms);
+    assert!(ready_timing.decision_requested_at_ms.is_none());
     let expected_checkout = original_read.physical.root.clone();
     assert_eq!(
         original_read
@@ -1544,6 +1567,16 @@ async fn qualify_review_source(correction: bool) {
         Some(execution.execution_ref.as_str())
     );
     assert_eq!(done.completion_note.as_deref(), Some(reason));
+    let done_timing = timing();
+    assert_eq!(
+        done_timing.ack_verified_at_ms,
+        ready_timing.ack_verified_at_ms
+    );
+    assert_eq!(
+        done_timing.evidence_ready_at_ms,
+        ready_timing.evidence_ready_at_ms
+    );
+    assert!(done_timing.decision_requested_at_ms >= ready_timing.evidence_ready_at_ms);
     let history_done = get_history(&mcp, &item_id).await;
     assert_eq!(
         history_done.entries.len(),
@@ -1609,6 +1642,7 @@ async fn qualify_review_source(correction: bool) {
     );
     assert_eq!(get_item(&reopened, &item_id).await, done);
     assert_eq!(get_history(&reopened, &item_id).await, history_done);
+    assert_eq!(timing(), done_timing);
     assert_eq!(read_invocation_count(&fixture.agy_count_file), 1);
     host.shutdown().await.expect("stop fixture host");
 }
@@ -9051,6 +9085,87 @@ async fn setup_required_paths_review_fixture(
         approval_id,
         item_id,
         execution_ref: execution.execution_ref,
+    }
+}
+
+#[tokio::test]
+async fn ordinary_review_measures_different_delivery_sizes_without_redispatch() {
+    for paths in [
+        vec!["src/lib.rs"],
+        vec!["src/lib.rs", "src/extra.rs", "src/detail.rs"],
+    ] {
+        let script = paths
+            .iter()
+            .map(|path| format!("printf 'verified\\n' > {path}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let f =
+            setup_required_paths_review_fixture("plan-timing-size", &paths, None, &script, false)
+                .await;
+        let notice = f
+            .mcp
+            .invoke_tool_json(
+                "ordinary_review_notice",
+                json!({"approval_id": f.approval_id}),
+                None,
+            )
+            .await
+            .unwrap();
+        let data = notice.structured_content.unwrap()["data"].clone();
+        assert_eq!(data["status"], "ready_for_semantic_review");
+        let read_id = data["read_id"].as_str().unwrap();
+        let store = crate::ordinary_review::ReviewStore::open(&f.fixture.state_dir).unwrap();
+        let read = store.read(read_id).unwrap();
+        let timing_key = crate::ordinary_review::ReviewTimingKey {
+            binding_id: read.scope.binding_id.clone(),
+            thread_id: read.scope.thread_id.clone(),
+            project_root: read.scope.origin.project_root.to_str().unwrap().to_owned(),
+            item_id: f.item_id.clone(),
+            execution_ref: f.execution_ref.clone(),
+            approval_id: f.approval_id.clone(),
+            task_id: read.scope.task_id.clone(),
+        };
+        let files = data["delivery"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), paths.len());
+        for path in &paths {
+            let file = files.iter().find(|entry| entry["path"] == *path).unwrap();
+            assert_eq!(file["text"], "verified\n");
+            assert_eq!(file["sha256"], review_sha256(b"verified\n"));
+            assert_eq!(
+                fs::read(Path::new(&read.physical.root).join(path)).unwrap(),
+                b"verified\n"
+            );
+        }
+        let checked = threadlane_core::observation::current_observation_time_ms();
+        let accepted = json!({"read_id": read_id,"verdict":"accept","reason":"All scoped fixture files and digests match."});
+        for _ in 0..2 {
+            let result = f
+                .mcp
+                .invoke_tool_json("ordinary_review_complete", accepted.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(result.structured_content.unwrap()["data"]["status"], "done");
+        }
+        let timing =
+            crate::ordinary_review::read_review_timing(&f.fixture.state_dir, &timing_key).unwrap();
+        let finished = read
+            .result
+            .worker_evidence
+            .as_ref()
+            .unwrap()
+            .completed_at_ms
+            .unwrap();
+        let ack = timing.ack_verified_at_ms.unwrap();
+        let ready = timing.evidence_ready_at_ms.unwrap();
+        let decision = timing.decision_requested_at_ms.unwrap();
+        let done = get_item(&f.mcp, &f.item_id).await.completed_at_ms.unwrap();
+        assert!([finished, ack, ready, checked, decision, done]
+            .windows(2)
+            .all(|w| w[0] <= w[1]));
+        assert_eq!(read_invocation_count(&f.fixture.agy_count_file), 1);
+        println!("local review files={} finish_to_ack_ms={} ack_to_check_ms={} check_to_request_ms={} request_to_done_ms={}",
+            paths.len(), ack-finished, checked-ack, decision-checked, done-decision);
+        f.host.shutdown().await.unwrap();
     }
 }
 

@@ -1375,6 +1375,18 @@ async fn desktop_workspace_snapshot(
 }
 
 #[tauri::command]
+async fn desktop_review_timing(
+    source_id: String,
+    key: threadlane_native::ordinary_review::ReviewTimingKey,
+    state: State<'_, ObservationService>,
+) -> Result<Option<threadlane_native::ordinary_review::ReviewTiming>, AppError> {
+    let service = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.review_timing(&source_id, &key))
+        .await
+        .map_err(|_| AppError::internal_join_error())
+}
+
+#[tauri::command]
 async fn desktop_observation_sources(
     state: State<'_, ObservationService>,
 ) -> Result<Vec<ObservationSource>, AppError> {
@@ -1558,6 +1570,7 @@ fn main() -> ExitCode {
             desktop_native_threads,
             desktop_observation_snapshot,
             desktop_workspace_snapshot,
+            desktop_review_timing,
             desktop_observation_sources,
             desktop_link_observation_context,
             desktop_codex_setup_status,

@@ -925,30 +925,30 @@ html[data-theme="light"] #app {
 
 .tl-mini-pill[data-tone="working"],
 .dp-pill[data-tone="working"] {
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.12);
-  border-color: rgba(56, 189, 248, 0.28);
+  color: var(--sky-12);
+  background: var(--sky-3);
+  border-color: var(--sky-7);
 }
 
 .tl-mini-pill[data-tone="attention"],
 .dp-pill[data-tone="attention"],
 .dp-pill[data-tone="unknown"] {
-  color: #fcd34d;
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(245, 158, 11, 0.3);
+  color: var(--amber-12);
+  background: var(--amber-3);
+  border-color: var(--amber-7);
 }
 
 .tl-mini-pill[data-tone="danger"],
 .dp-pill[data-tone="danger"] {
-  color: #fca5a5;
-  background: rgba(239, 68, 68, 0.14);
-  border-color: rgba(239, 68, 68, 0.3);
+  color: var(--red-12);
+  background: var(--red-3);
+  border-color: var(--red-7);
 }
 
 .dp-pill[data-tone="success"] {
-  color: #86efac;
-  background: rgba(34, 197, 94, 0.12);
-  border-color: rgba(34, 197, 94, 0.26);
+  color: var(--green-12);
+  background: var(--green-3);
+  border-color: var(--green-7);
 }
 
 /* --------------------------------------------------------------------------

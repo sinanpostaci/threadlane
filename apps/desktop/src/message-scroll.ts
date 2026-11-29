@@ -1757,6 +1757,9 @@ export interface ChatWorkExecutionSummaryView {
   statusLabel: string;
   tone: ChatWorkTone;
   duration: ChatWorkExecutionDuration | null;
+  reviewScope?: { approvalId: string; taskId: string };
+  finishedAtMs?: number | null;
+  completedAtMs?: number | null;
   /** Additive current-clock inputs; older literal summaries may omit them. */
   startedAtMs?: number | null;
   presence?: ChatWorkPresence | null;
@@ -2560,6 +2563,10 @@ export function buildChatWorkExecutionSummaries(
       tone: presentation.tone,
       duration: resolveChatWorkExecutionDuration(execution, statusKey),
       startedAtMs: execution.started_at_ms,
+      finishedAtMs: execution.finished_at_ms,
+      completedAtMs: item?.current_execution_ref === execution.execution_ref && item.status === 'done'
+        ? item.completed_at_ms : null,
+      reviewScope: { approvalId: execution.approval_id, taskId: execution.task_id },
       presence: presenceByExecution.get(presenceJoinKey) ?? null,
       itemStatus: item?.status ?? null,
       itemCurrentExecutionRef: item?.current_execution_ref ?? null,

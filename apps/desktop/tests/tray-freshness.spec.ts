@@ -881,6 +881,15 @@ test.describe('System tray passive sample staleness', () => {
     }
   });
 
+  test('distinguishes two actions for the same chat by accessible name', async ({ page }) => {
+    const snapshot = updateNativeActivityFixture(buildMinimalChatWorkspaceSnapshot(), CHAT_ALPHA_IDENTITY, 'waiting_for_input');
+    await installControlledDateBeforeLoad(page, snapshot.generated_at_ms);
+    await installWorkspaceTauriFixture(page, { workspaceSnapshot: snapshot, windowLabel: 'tray' });
+    await page.goto('/?surface=tray');
+    await expect(page.getByRole('button', { name: 'Worker running · Open Workspace UI Contract in Codex' })).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'Coworker waiting for input · Open Workspace UI Contract in Codex' })).toHaveCount(1);
+  });
+
   test('withholds expired live counts beside a retained Done result and shows a partially refreshed count', async ({
     page,
   }) => {

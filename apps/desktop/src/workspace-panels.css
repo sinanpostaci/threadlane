@@ -2159,3 +2159,18 @@ html[data-theme="light"] .tl-drawer-dialog {
 .tl-decision-popover-row { justify-content: space-between; }
 .tl-decision-popover-row dt { color: var(--gray-11); }
 .tl-decision-popover-row dd { margin: 0; }
+
+.tl-cw-review-progress {
+  margin-block: 4px;
+  color: var(--cw-fg-muted);
+  font-size: 12px;
+}
+
+.tl-cw-review-progress > summary { cursor: pointer; }
+.tl-cw-review-progress dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 12px;
+  margin: 4px 0;
+}
+.tl-cw-review-progress dd { margin: 0; font-variant-numeric: tabular-nums; }

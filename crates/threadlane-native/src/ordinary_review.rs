@@ -27,6 +27,9 @@ use crate::fs_safety::{
 };
 
 mod source_checkout;
+mod timing;
+pub(crate) use timing::Stage;
+pub use timing::{read_review_timing, ReviewTiming, ReviewTimingKey};
 
 const LABEL: &str = "ordinary review state";
 const MAX_SOURCE_FILES: usize = 128;
@@ -1677,6 +1680,69 @@ mod tests {
         assert!(dirty.contains("repository was not clean at the expected base"));
 
         assert!(incomplete.contains("incomplete evidence"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_timing_is_private_attempt_scoped_and_keeps_first_observation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = prepare_private_dir(&tmp.path().join("state"), LABEL).unwrap();
+        let scope = scope();
+        let key = ReviewTimingKey {
+            binding_id: scope.binding_id.clone(),
+            thread_id: scope.thread_id.clone(),
+            project_root: scope.origin.project_root.to_str().unwrap().into(),
+            item_id: scope.item_id.clone(),
+            execution_ref: "first".into(),
+            approval_id: scope.approval_id.clone(),
+            task_id: scope.task_id.clone(),
+        };
+        assert!(read_review_timing(&state, &key).is_none());
+        assert!(!state.join("ordinary-reviews").exists());
+        let store = ReviewStore::open(&state).unwrap();
+        store.observe_timing(&scope, "first", Stage::AckVerified, 100);
+        store.observe_timing(&scope, "first", Stage::AckVerified, 500);
+        store.observe_timing(&scope, "first", Stage::EvidenceReady, 120);
+        assert_eq!(
+            read_review_timing(&state, &key).unwrap(),
+            ReviewTiming {
+                ack_verified_at_ms: Some(100),
+                evidence_ready_at_ms: Some(120),
+                decision_requested_at_ms: None,
+            }
+        );
+        let attempts = [
+            ReviewTimingKey {
+                execution_ref: "retry".into(),
+                ..key.clone()
+            },
+            ReviewTimingKey {
+                project_root: "/other".into(),
+                ..key.clone()
+            },
+            ReviewTimingKey {
+                thread_id: "other".into(),
+                ..key.clone()
+            },
+            ReviewTimingKey {
+                task_id: "another".into(),
+                ..key.clone()
+            },
+            ReviewTimingKey {
+                approval_id: "another".into(),
+                ..key.clone()
+            },
+        ];
+        assert!(attempts
+            .iter()
+            .all(|other| read_review_timing(&state, other).is_none()));
+        store.observe_timing(&scope, "first", Stage::DecisionRequested, 150);
+        assert_eq!(
+            read_review_timing(&state, &key)
+                .unwrap()
+                .decision_requested_at_ms,
+            Some(150)
+        );
     }
 
     fn scope() -> ReviewScope {

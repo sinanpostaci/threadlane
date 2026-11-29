@@ -125,7 +125,7 @@ const STALE_ADVANCE_MS = WORKSPACE_SAMPLE_STALE_THRESHOLD_MS + 1_001;
 
 const APPEARANCE_STORAGE_KEY = 'threadlane.desktop.appearance.v1';
 
-function minimalAppearanceStorage(theme: 'light' | 'dark'): string {
+function minimalAppearanceStorage(theme: 'light' | 'dark' | 'system'): string {
   return JSON.stringify({
     theme,
     surface: 'glass',
@@ -140,7 +140,7 @@ async function installMinimal(
   page: Page,
   viewport: { width: number; height: number } = { width: 1040, height: 760 },
   options: {
-    appearanceTheme?: 'light' | 'dark';
+    appearanceTheme?: 'light' | 'dark' | 'system';
     workspaceSnapshot?: WorkspaceSnapshot;
   } = {},
 ) {
@@ -363,10 +363,8 @@ async function waitForFiniteAnimations(scope: Locator): Promise<void> {
   });
 }
 
-async function expectReadableDrawerTitle(dialog: Locator, title: string): Promise<void> {
-  const titleElement = dialog.getByText(title, { exact: true }).first();
-  await expect(titleElement).toBeVisible();
-  const metrics = await titleElement.evaluate((element) => {
+async function textMetrics(locator: Locator) {
+  return locator.evaluate((element) => {
     interface RgbaColor {
       r: number;
       g: number;
@@ -504,6 +502,12 @@ async function expectReadableDrawerTitle(dialog: Locator, title: string): Promis
         element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 1,
     };
   });
+}
+
+async function expectReadableDrawerTitle(dialog: Locator, title: string): Promise<void> {
+  const titleElement = dialog.getByText(title, { exact: true }).first();
+  await expect(titleElement).toBeVisible();
+  const metrics = await textMetrics(titleElement);
 
   expect(metrics.visible, `${title} must be visible`).toBe(true);
   expect(metrics.text, `${title} must render its complete title text`).toBe(title);
@@ -1468,6 +1472,122 @@ test.describe('Minimal chat stream, archive, scroll, and read-only backlog drawe
     await closeBacklogWithEscape(page);
     await expect(backlogButton(page)).toBeFocused();
   });
+
+  test('reads the selected Worker timing only when expanded and preserves missing evidence', async ({ page }) => {
+    await installWorkerMetadata(page);
+    await page.evaluate(() => {
+      const bridge = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+      const original = bridge.invoke.bind(bridge);
+      bridge.invoke = async (cmd, args) => {
+        if (cmd !== 'desktop_review_timing') return original(cmd, args);
+        const { key } = args as { key: { execution_ref: string } };
+        document.documentElement.dataset.timingAttempt = key.execution_ref;
+        return { ack_verified_at_ms: 1_700_000_000_000, evidence_ready_at_ms: 1_700_000_002_500, decision_requested_at_ms: null };
+      };
+    });
+    const checking = await resolveStreamEventRow(page, MINIMAL_CHAT_CHECKING_EVENT_TITLE);
+    const details = checking.locator('.tl-cw-review-progress');
+    await expect(details).toBeVisible();
+    await expect(page.locator('html')).not.toHaveAttribute('data-timing-attempt', /./);
+    await details.locator('summary').click();
+    await expect(page.locator('html')).toHaveAttribute('data-timing-attempt', MINIMAL_CHAT_ALPHA_CHECKING_EXECUTION_REF);
+    await expect(details.getByText(/\(\+2[,.]5 s\)/)).toHaveCount(1);
+    await expect(details.locator('dt').filter({ hasText: 'Done recorded' }).locator('+ dd')).toHaveText('Not recorded');
+    await expect(details.locator('dt').filter({ hasText: 'Acceptance requested' }).locator('+ dd')).toHaveText('Not recorded');
+    await expect(page.locator('details.tl-cw-review-progress[open]')).toHaveCount(1);
+  });
+
+  test('saves, discards and deletes a disposable profile with the keyboard', async ({ page }) => {
+    const controller = await installMinimal(page);
+    await sidebar(page).getByRole('button', { name: 'Profiles', exact: true }).click();
+    const profiles = page.locator('.tl-profiles');
+    const input = profiles.getByLabel('Profile name');
+    const original = await input.inputValue();
+    const clone = profiles.getByRole('button', { name: `Clone ${original}` });
+    await clone.focus();
+    await page.keyboard.press('Enter');
+    const name = 'Keyboard test copy';
+    await input.fill(name);
+    const save = profiles.getByRole('button', { name: /^(Create profile|Save profile|Save changes)$/ });
+    await save.focus();
+    await page.keyboard.press('Enter');
+    await expect.poll(async () => (await controller.getRegistrySnapshot())?.profiles.some(p => p.name === name)).toBe(true);
+    await input.fill('Unsaved edits');
+    const originalRow = profiles.getByRole('group', { name: 'Profiles', exact: true }).getByRole('button', { name: new RegExp(original) }).first();
+    await originalRow.focus();
+    await page.keyboard.press('Enter');
+    const prompt = profiles.getByRole('alertdialog');
+    await expect(prompt.getByRole('button', { name: 'Stay here' })).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(prompt.getByRole('button', { name: 'Discard changes' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(input).toHaveValue(original);
+    const copyRow = profiles.getByRole('group', { name: 'Profiles', exact: true }).getByRole('button', { name: new RegExp(name) });
+    await copyRow.focus();
+    await page.keyboard.press('Enter');
+    await expect(input).toHaveValue(name);
+    const remove = profiles.getByRole('button', { name: `Delete ${name}` });
+    await remove.focus();
+    await page.keyboard.press('Enter');
+    await expect(prompt.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(prompt.getByRole('button', { name: 'Delete profile' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect.poll(async () => (await controller.getRegistrySnapshot())?.profiles.map(p => p.name)).not.toContain(name);
+    await expect(originalRow).toBeVisible();
+  });
+
+  for (const preference of ['light', 'dark', 'system'] as const) {
+    test(`keeps profile controls readable with ${preference} appearance and keyboard confirmation`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: 'light' });
+      await installMinimal(page, { width: 1040, height: 760 }, { appearanceTheme: preference });
+      await sidebar(page).getByRole('button', { name: 'Profiles', exact: true }).click();
+      const profiles = page.locator('.tl-profiles');
+      const title = profiles.getByText('Profiles', { exact: true }).first();
+      const help = profiles.locator('.tl-profiles-readiness-card').first().locator('.rt-Text').last();
+      const clone = profiles.getByRole('button', { name: /^Clone / });
+      const working = sidebar(page).locator('.tl-mini-pill[data-tone="working"], .dp-pill[data-tone="working"]').first();
+      async function checkContrast() {
+        for (const label of [title, help, clone, working]) {
+          await expect(label).toBeVisible();
+          const metrics = await textMetrics(label);
+          expect(metrics.contrast, metrics.text).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      await checkContrast();
+      await clone.focus();
+      expect((await textMetrics(clone)).contrast).toBeGreaterThanOrEqual(4.5);
+      if (preference === 'system') {
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+        await checkContrast();
+      }
+
+      const remove = profiles.getByRole('button', { name: /^Delete / });
+      await remove.focus();
+      await page.keyboard.press('Enter');
+      const confirm = profiles.getByRole('alertdialog');
+      await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeFocused();
+      await page.keyboard.press('Tab');
+      await expect(confirm.getByRole('button', { name: 'Delete profile' })).toBeFocused();
+      await page.keyboard.press('Tab');
+      await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(confirm).toHaveCount(0);
+      await expect(remove).toBeFocused();
+      const name = profiles.getByLabel('Profile name');
+      await name.fill('Edited with keyboard');
+      const newProfile = profiles.getByRole('button', { name: 'New profile', exact: true });
+      await newProfile.focus();
+      await page.keyboard.press('Enter');
+      await expect(confirm.getByRole('button', { name: 'Stay here' })).toBeFocused();
+      await page.keyboard.press('Tab');
+      expect(await confirm.evaluate(el => el.contains(document.activeElement))).toBe(true);
+      await page.keyboard.press('Escape');
+      await expect(newProfile).toBeFocused();
+      await expect(name).toHaveValue('Edited with keyboard');
+    });
+  }
 
   test('keeps drawer item titles readable in light and dark themes after finite animation, restores focus, and avoids overflow', async ({
     page,

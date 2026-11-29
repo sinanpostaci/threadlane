@@ -78,6 +78,29 @@ impl ObservationService {
         registry.inventory().sources
     }
 
+    /// Reads timestamps only for an explicitly expanded attempt in a known source.
+    pub(crate) fn review_timing(
+        &self,
+        source_id: &str,
+        key: &threadlane_native::ordinary_review::ReviewTimingKey,
+    ) -> Option<threadlane_native::ordinary_review::ReviewTiming> {
+        let inventory = self.registry.inventory();
+        let mut sources = inventory
+            .specs
+            .iter()
+            .filter(|spec| spec.source.id == source_id);
+        let source = sources.next()?;
+        if sources.next().is_some() || source.runtime_state_dirs.len() > 16 {
+            return None;
+        }
+        let mut matches = source
+            .runtime_state_dirs
+            .iter()
+            .filter_map(|dir| threadlane_native::ordinary_review::read_review_timing(dir, key));
+        let result = matches.next()?;
+        matches.next().is_none().then_some(result)
+    }
+
     /// Explicitly links a validated private Threadlane context file into the observation registry.
     pub(crate) fn link_context(&self, path: &Path) -> Result<ObservationSource, AppError> {
         let raw = path.to_string_lossy();

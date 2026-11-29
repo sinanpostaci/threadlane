@@ -5081,6 +5081,12 @@ impl PairedMcpServer {
                 "Notice budget expired before result reconciliation.",
             ));
         }
+        store.observe_timing(
+            &scope,
+            &receipt.execution_ref,
+            ordinary_review::Stage::AckVerified,
+            current_observation_time_ms(),
+        );
         if terminal.kind != threadlane_core::EventKind::WorkerCompleted {
             let result = service
                 .result(
@@ -5682,6 +5688,12 @@ impl PairedMcpServer {
                 "Original terminal event has not been acknowledged.",
             ));
         }
+        store.observe_timing(
+            &scope,
+            &context.execution.execution_ref,
+            ordinary_review::Stage::AckVerified,
+            current_observation_time_ms(),
+        );
         let execution_ref = context.execution.execution_ref.clone();
         let result = service
             .result(
@@ -5875,6 +5887,12 @@ impl PairedMcpServer {
         let id = store
             .store_read(&read)
             .map_err(|e| Self::format_planning_gateway_error(binding, TOOL, e))?;
+        store.observe_timing(
+            &read.scope,
+            &read.context.execution.execution_ref,
+            ordinary_review::Stage::EvidenceReady,
+            current_observation_time_ms(),
+        );
         let view = ordinary_review::view(&id, &read)
             .map_err(|e| Self::format_planning_gateway_error(binding, TOOL, e))?;
         Self::format_planning_gateway_result(binding, TOOL, view)
@@ -5906,6 +5924,7 @@ impl PairedMcpServer {
         params: ReviewCompleteParams,
     ) -> Result<CallToolResult, CallToolResult> {
         const TOOL: &str = "ordinary_review_complete";
+        let received_at = current_observation_time_ms();
         ordinary_review::validate_decision(&params)
             .map_err(|e| Self::format_planning_gateway_error(binding, TOOL, e))?;
         let origin = self.review_origin(TOOL, binding, thread)?;
@@ -6061,6 +6080,12 @@ impl PairedMcpServer {
         store
             .store_decision(&intent)
             .map_err(|e| Self::format_planning_gateway_error(binding, TOOL, e))?;
+        store.observe_timing(
+            &read.scope,
+            &read.context.execution.execution_ref,
+            ordinary_review::Stage::DecisionRequested,
+            received_at,
+        );
         let completion_params = expected_binding.complete_params(&params.reason, &evidence);
         self.execute_guarded_review_completion(
             binding,

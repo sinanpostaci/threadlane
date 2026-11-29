@@ -22,7 +22,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { ToolBrand } from './app-brand.tsx';
 import type { ProfilesPanelProps } from './app-contract.ts';
@@ -463,6 +463,54 @@ function resolveEffortSelectState(
   };
 }
 
+function ProfileConfirmation({ label, tone, busy, onCancel, children }: {
+  label: string;
+  tone: 'warn' | 'danger';
+  busy: boolean;
+  onCancel: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    const section = dialog.closest('.tl-profiles');
+    const safeAction = dialog.querySelector<HTMLButtonElement>('[data-safe-action]');
+    if (safeAction) safeAction.autofocus = true;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      if (section?.isConnected && document.activeElement === document.body) {
+        section.querySelector<HTMLElement>('[data-new-profile]')?.focus();
+      }
+    };
+  }, []);
+
+  return (
+    <dialog ref={ref} role="alertdialog" aria-label={label} className="tl-profiles-callout" data-tone={tone}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onCancel();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Tab') return;
+        const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled');
+        const first = buttons[0];
+        const last = buttons[buttons.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first?.focus();
+        }
+      }}
+    >
+      {children}
+    </dialog>
+  );
+}
+
 export function ProfilesPanel(props: ProfilesPanelProps) {
   const {
     registry,
@@ -896,6 +944,7 @@ export function ProfilesPanel(props: ProfilesPanelProps) {
               highContrast
               className="tl-profiles-primary-btn"
               disabled={busy}
+              data-new-profile
               onClick={() =>
                 setState((prev) => beginCreateProfile(prev, compact))
               }
@@ -1310,11 +1359,11 @@ export function ProfilesPanel(props: ProfilesPanelProps) {
           </div>
 
           {isConfirmingDelete && savedSourceProfile ? (
-            <div
-              className="tl-profiles-callout"
-              data-tone="danger"
-              role="alertdialog"
-              aria-label={`Confirm deletion of ${savedSourceProfile.name}`}
+            <ProfileConfirmation
+              label={`Confirm deletion of ${savedSourceProfile.name}`}
+              tone="danger"
+              busy={busy}
+              onCancel={() => setState((prev) => cancelDeleteProfile(prev))}
             >
               <div className="tl-profiles-callout-copy">
                 <Text size="2" weight="bold">
@@ -1347,12 +1396,13 @@ export function ProfilesPanel(props: ProfilesPanelProps) {
                   color="gray"
                   className="tl-profiles-touch-btn"
                   disabled={busy}
+                  data-safe-action
                   onClick={() => setState((prev) => cancelDeleteProfile(prev))}
                 >
                   Cancel
                 </Button>
               </div>
-            </div>
+            </ProfileConfirmation>
           ) : null}
 
           {activeDraft.externalChanged ? (
@@ -2230,11 +2280,11 @@ export function ProfilesPanel(props: ProfilesPanelProps) {
       ) : null}
 
       {state.pendingSwitch ? (
-        <div
-          className="tl-profiles-callout"
-          data-tone="warn"
-          role="alertdialog"
-          aria-label="Unsaved profile changes"
+        <ProfileConfirmation
+          label="Unsaved profile changes"
+          tone="warn"
+          busy={busy}
+          onCancel={() => setState((prev) => cancelPendingSwitch(prev))}
         >
           <div className="tl-profiles-callout-copy">
             <Text size="2" weight="bold">
@@ -2297,12 +2347,13 @@ export function ProfilesPanel(props: ProfilesPanelProps) {
               color="gray"
               className="tl-profiles-touch-btn"
               disabled={busy}
+              data-safe-action
               onClick={() => setState((prev) => cancelPendingSwitch(prev))}
             >
               Stay here
             </Button>
           </div>
-        </div>
+        </ProfileConfirmation>
       ) : null}
 
       {!snapshot ? (
