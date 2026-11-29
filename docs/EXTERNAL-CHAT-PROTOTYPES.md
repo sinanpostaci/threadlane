@@ -85,8 +85,10 @@ read. A fork requires its own enrollment.
 
 The 2.4.2 server API has a prompt and synthetic-message route. This adapter
 makes only read requests and never uses those routes. The OpenCode GUI API has
-a session-tab operation that accepts a server ID and session ID. Native
-navigation is a separate acceptance step. See the
+a session-tab operation that accepts a server ID and session ID. For a
+single open Desktop window connected to its own local sidecar, the optional
+[Desktop return extension](../extensions/opencode-return/README.md) lets the
+user pin an open session and return to its tab later. See the
 [OpenCode API](https://opencode.ai/docs/api), the
 [pinned MCP metadata source](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/mcp/client.ts#L899-L911)
 and the
@@ -218,8 +220,11 @@ Those tests use fixtures. Real client qualification is tracked independently:
 - The installed OpenCode Desktop 2.4.2 was also tested in an isolated virtual
   display. Each manually opened session showed its own original frame for the
   same project. After both sessions were given the same title, the native
-  search listed two separate rows. Automatic adapter-initiated focus remains
-  unqualified.
+  search listed two separate rows. With the optional extension enabled, the
+  user-initiated return selected the pinned session from the identically
+  titled sibling and preserved the window and tab counts. A closed target,
+  changed process identity or different project left the selected tab in
+  place. Automatic adapter-initiated focus remains unqualified.
 - The OpenCode Worker canary used the actual installed OpenCode server with a
   deterministic loopback model response fixture and a deterministic Worker
   executable. Two same-project chats started approved isolated Workers,
