@@ -63,6 +63,15 @@ nix build .#threadlane
 nix run .#threadlane -- --help
 ```
 
+The CLI package includes `threadlane-worker` for trusted local inventory, worktree
+cleanup, and delivery evidence archives. After `nix build .#threadlane`, use the
+packaged executable with the [maintenance commands](WORKERS.md#trusted-local-maintenance).
+
+```sh
+./result/bin/threadlane-worker inventory --help
+./result/bin/threadlane-worker archive-create --help
+```
+
 Build or run the Linux desktop package:
 
 ```sh

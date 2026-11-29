@@ -120,12 +120,23 @@ let
       "--package" "threadlane"
       "--package" "threadlane-native"
       "--package" "threadlane-host"
+      "--package" "threadlane-workers"
       "--package" "threadlane-operations"
       "--package" "threadlane-decisions"
       "--package" "threadlane-codex-bridge"
     ];
     nativeBuildInputs = [ pkgs.pkg-config ];
     doCheck = false;
+    doInstallCheck = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform;
+    installCheckPhase = ''
+      runHook preInstallCheck
+      worker="$out/bin/threadlane-worker"
+      test -x "$worker"
+      for command in inventory cleanup archive-create archive-verify archive-restore; do
+        "$worker" "$command" --help > /dev/null
+      done
+      runHook postInstallCheck
+    '';
 
     meta = {
       description = "Threadlane local supervisor, trusted CLI, and stdio MCP adapter";
