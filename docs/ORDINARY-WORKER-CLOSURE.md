@@ -7,6 +7,7 @@ For native review, retain the successful `ordinary_review_scope` response's
 separate receipt for each parallel task. Use the original scope receipt for
 the matching notification, including after a reconnect and identity check:
 
+<!-- example:match-scope-receipt -->
 ```js
 const { approval_id, task_id, item_id } = scopeReceipt;
 if (task_id !== expectedTask || item_id !== expectedItem || approval_id !== startApproval) {
@@ -50,6 +51,7 @@ In the legacy/manual packaged closure path (`client.accept` / **Guarded Done aft
 
 #### Prepare the origin before starting
 
+<!-- example:prepare-origin -->
 ```js
 const id = APPROVAL_ID;
 if (typeof id !== "string" || !/^apr_[0-9a-f]{32}$/.test(id)) throw new Error("invalid approval ID");
@@ -84,6 +86,7 @@ text(JSON.stringify({origin: current.origin}));
 
 #### Notice using the retained origin
 
+<!-- example:read-notice -->
 ```js
 const id = NOTICE_APPROVAL_ID;
 if (typeof id !== "string" || !/^apr_[0-9a-f]{32}$/.test(id)) throw new Error("invalid approval ID");
@@ -132,6 +135,7 @@ if (origin == null) {
 
 #### Guarded Done after semantic review
 
+<!-- example:record-decision -->
 ```js
 const decision = REVIEW_DECISION;
 const ready = decision && await load("threadlane/closure-ready/" + decision.read_id);
@@ -150,6 +154,7 @@ text(JSON.stringify(await client.accept(decision)));
 
 Reconnect and refetch the current guide. If the exact original 14-field `origin` printed before start is available, bind that verbatim object as `CLOSURE_ORIGIN` in this separate read-only recovery recipe. Do not reconstruct it from the current connection or notice. The paired verifier checks every field before it is stored; a retained conflict refuses. Then run the notice recipe in a fresh isolate without `CLOSURE_ORIGIN`. If the original is unavailable, stop and reconcile the original receipt without effects.
 
+<!-- example:recover-origin -->
 ```js
 const id = NOTICE_APPROVAL_ID, supplied = CLOSURE_ORIGIN;
 if (typeof id !== "string" || !/^apr_[0-9a-f]{32}$/.test(id) || !supplied || typeof supplied !== "object" || Array.isArray(supplied)) throw new Error("invalid original origin");
@@ -328,6 +333,7 @@ repeat approval, or probe UI, readiness, or status.
 
 For a read created before the ready adapter was retained, use the original verified completion recipe after independently reviewing its physical evidence. Bind `ACCEPTANCE_CONTEXT = {read_id, command_key, acceptance_note, acceptance_evidence}` to the returned read ID, a fresh key, your user-language note and actual evidence. The fresh key is 1–128 UTF-8 bytes without control characters or surrounding whitespace; note and evidence are nonblank, at most 2048 UTF-8 bytes each, and contain no NUL. Do not create or infer a missing read; reconcile unknown effects without retrying.
 
+<!-- example:complete-legacy -->
 ```js
 const acceptance = ACCEPTANCE_CONTEXT, index = acceptance && await load("threadlane/closure-read-index/" + acceptance.read_id), origin = index && index.origin;
 if (!origin) throw new Error("missing original read; reconcile before completion");

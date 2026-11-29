@@ -1813,6 +1813,24 @@ test("doneView fails closed for conflicting or missing Done facts", async () => 
   }
 });
 
+const guidePath = path.join(here, "../../../docs/MCP-OPERATING-GUIDE.md");
+const closurePath = path.join(here, "../../../docs/ORDINARY-WORKER-CLOSURE.md");
+
+function readExamples(documentPath) {
+  const markdown = fs.readFileSync(documentPath, "utf8");
+  const examples = new Map();
+  for (const [, id, body] of markdown.matchAll(
+    /^<!-- example:([a-z-]+) -->\n```js\n([\s\S]*?)^```$/gm
+  )) {
+    assert.ok(!examples.has(id), `${documentPath}: duplicate example ${id}`);
+    examples.set(id, body);
+  }
+  return (id) => {
+    assert.ok(examples.has(id), `${documentPath}: missing example ${id}`);
+    return examples.get(id);
+  };
+}
+
 test("legacy callback and guide prep/complete work with typed data in fresh isolates", async () => {
   const guide = fs.readFileSync(
     path.join(here, "../../../docs/MCP-OPERATING-GUIDE.md"),
@@ -1820,15 +1838,10 @@ test("legacy callback and guide prep/complete work with typed data in fresh isol
   );
   assert.ok(!guide.includes(["text(", "await tools.exec_command"].join("")));
   assert.ok(!guide.includes(["con", "sole", "lo", "g"].join("")));
-  const rawBlocks = [...guide.matchAll(/```js\n([\s\S]*?)```/g)].slice(0, 3).map((match) => match[1]);
-  assert.equal(rawBlocks.length, 3, "guide must contain prep, callback, and complete recipes");
-
   const prepBlock = legacyPrepBlock;
   const completeBlock = legacyCompleteBlock;
   const readBlock = legacyReadBlock;
-  rawBlocks[0] = prepBlock;
-  rawBlocks[1] = readBlock;
-  rawBlocks[2] = completeBlock;
+  const rawBlocks = [prepBlock, readBlock, completeBlock];
   assert.ok(prepBlock.includes("const input = APPROVED_TASK_CONTEXT;"));
   assert.equal((prepBlock.match(/APPROVED_TASK_CONTEXT/g) || []).length, 1);
   assert.ok(completeBlock.includes("const acceptance = ACCEPTANCE_CONTEXT;"));
@@ -2087,20 +2100,8 @@ test("legacy callback and guide prep/complete work with typed data in fresh isol
   });
 });
 
-function documentRecipeBlocks(documentPath) {
-  const document = fs.readFileSync(documentPath, "utf8");
-  const blocks = [...document.matchAll(/```js\n([\s\S]*?)```/g)].map((match) => match[1]);
-  blocks[0] = legacyPrepBlock;
-  blocks[1] = legacyReadBlock;
-  blocks[2] = legacyCompleteBlock;
-  return blocks.slice(0, 3);
-}
-
-function makeGuideEnvironment(
-  documentPath = path.join(here, "../../../docs/MCP-OPERATING-GUIDE.md")
-) {
-  const blocks = documentRecipeBlocks(documentPath);
-  assert.equal(blocks.length, 3);
+function makeGuideEnvironment() {
+  const blocks = [legacyPrepBlock, legacyReadBlock, legacyCompleteBlock];
   const template = {
     schema_version: 1,
     tool: "threadlane closure-template",
@@ -2203,7 +2204,6 @@ function makeGuideEnvironment(
     );
   };
   return {
-    documentPath,
     blocks,
     template,
     approvedContext,
@@ -2481,10 +2481,6 @@ test("MCP guide completion refuses stale, missing, or changed report correlation
 });
 
 test("legacy callback refuses mixed prep input/start bindings before effects", async () => {
-  const documents = [
-    ["MCP guide", path.join(here, "../../../docs/MCP-OPERATING-GUIDE.md")],
-    ["closure doc", path.join(here, "../../../docs/ORDINARY-WORKER-CLOSURE.md")]
-  ];
   const bindingKey = "threadlane/start-binding.json";
   const nextContext = (env, suffix) => {
     const next = clone(env.approvedContext);
@@ -2550,9 +2546,10 @@ test("legacy callback refuses mixed prep input/start bindings before effects", a
     assert.equal(env.stored.has("threadlane/closure-done-receipt.json"), false, label);
   };
 
-  for (const [label, documentPath] of documents) {
+  const label = "legacy recipe";
+  {
     {
-      const structure = makeGuideEnvironment(documentPath);
+      const structure = makeGuideEnvironment();
       assert.equal(structure.blocks.length, 3, `${label}: three literal fresh-isolate examples`);
       assert.equal(
         (structure.blocks[0].match(/APPROVED_TASK_CONTEXT/g) || []).length,
@@ -2614,7 +2611,7 @@ test("legacy callback refuses mixed prep input/start bindings before effects", a
     }
 
     {
-      const env = makeGuideEnvironment(documentPath);
+      const env = makeGuideEnvironment();
       await prepareAndRead(env);
       const report = JSON.parse(env.stored.get("threadlane/closure-report.json"));
       assert.equal(report.status, "ready_for_semantic_review", label);
@@ -2637,7 +2634,7 @@ test("legacy callback refuses mixed prep input/start bindings before effects", a
     }
 
     {
-      const env = makeGuideEnvironment(documentPath);
+      const env = makeGuideEnvironment();
       await prepareAndRead(env);
       const snapshot = storedSnapshot(env);
       const counts = readCounts(env);
@@ -2684,7 +2681,7 @@ test("legacy callback refuses mixed prep input/start bindings before effects", a
       ["throw", () => { throw new Error("lost start reply"); }],
       ["lost", () => undefined]
     ]) {
-      const env = makeGuideEnvironment(documentPath);
+      const env = makeGuideEnvironment();
       await prepareAndRead(env);
       const snapshot = storedSnapshot(env);
       const counts = readCounts(env);
@@ -2748,7 +2745,7 @@ test("legacy callback refuses mixed prep input/start bindings before effects", a
         env.stored.set(bindingKey, JSON.stringify({ start: binding.start }));
       }]
     ]) {
-      const env = makeGuideEnvironment(documentPath);
+      const env = makeGuideEnvironment();
       await prepareAndRead(env);
       const snapshot = storedSnapshot(env);
       mutate(env);
@@ -2776,13 +2773,9 @@ test("legacy callback refuses mixed prep input/start bindings before effects", a
 });
 
 test("ordinary closure client returns a compact verified view while raw evidence and physical text stay unchanged", async () => {
-  const documents = [
-    path.join(here, "../../../docs/MCP-OPERATING-GUIDE.md"),
-    path.join(here, "../../../docs/ORDINARY-WORKER-CLOSURE.md")
-  ];
-  for (const documentPath of documents) {
-    const label = path.basename(documentPath);
-    const env = makeGuideEnvironment(documentPath);
+  const label = "legacy recipe";
+  {
+    const env = makeGuideEnvironment();
     await env.runRecipe(0, { APPROVED_TASK_CONTEXT: clone(env.approvedContext) });
     await env.runRecipe(1);
 
@@ -3169,10 +3162,6 @@ test("ordinary closure client refuses corrupt or changed retained Done evidence"
 });
 
 test("ordinary closure client isolates completion records by original execution", async () => {
-  const documents = [
-    path.join(here, "../../../docs/MCP-OPERATING-GUIDE.md"),
-    path.join(here, "../../../docs/ORDINARY-WORKER-CLOSURE.md")
-  ];
   const secondExecution = makeSecondExecution();
   const secondResult = makeResultForExecution(
     secondExecution,
@@ -3189,10 +3178,10 @@ test("ordinary closure client isolates completion records by original execution"
     completed_at_ms: completedAtMs
   });
 
-  for (const documentPath of documents) {
-    const label = path.basename(documentPath);
+  const label = "legacy recipe";
+  {
     for (const scenario of ["client", "legacy", "legacy-no-intent"]) {
-      const env = makeGuideEnvironment(documentPath);
+      const env = makeGuideEnvironment();
       installGuideCompletionClock(env, [5000, 6000]);
       await env.runRecipe(0, { APPROVED_TASK_CONTEXT: clone(env.approvedContext) });
       await env.runRecipe(1);
@@ -3454,43 +3443,60 @@ test("a later notice acknowledges its own batch and retains the accepted deliver
   assert.equal(JSON.parse(env.texts.at(-1)).status, "done");
 });
 
-test("closure client wrappers stay compact, identical, and within document byte budgets", () => {
-  const guidePath = path.join(here, "../../../docs/MCP-OPERATING-GUIDE.md");
-  const closurePath = path.join(here, "../../../docs/ORDINARY-WORKER-CLOSURE.md");
+test("closure client wrappers stay compact, identical, and within document byte budgets", async () => {
   const quickstartPath = path.join(here, "../../../docs/ORDINARY-WORKER-QUICKSTART.md");
   const guide = fs.readFileSync(guidePath, "utf8");
   const quickstart = fs.readFileSync(quickstartPath, "utf8");
   assert.ok(Buffer.byteLength(guide, "utf8") <= 16384, "guide stays within 16384 UTF-8 bytes");
   assert.ok(Buffer.byteLength(quickstart, "utf8") <= 4096, "quickstart stays within 4096 UTF-8 bytes");
 
-  const readBlocks = (p) => [...fs.readFileSync(p, "utf8").matchAll(/```js\n([\s\S]*?)```/g)].map((m) => m[1]);
-  const guideBlocks = readBlocks(guidePath);
-  const closureBlocks = readBlocks(closurePath);
-  assert.equal(guideBlocks.length, 3);
-  assert.equal(closureBlocks.length, 5);
-  assert.equal(guideBlocks[1], closureBlocks[1], "read wrappers are identical");
-  assert.equal(guideBlocks[2], closureBlocks[2], "complete wrappers are identical");
+  const guideExample = readExamples(guidePath);
+  const closureExample = readExamples(closurePath);
+  const scopeExample = closureExample("match-scope-receipt");
+  const notice = [];
+  const runScopeExample = (approvalId) => vm.runInNewContext(
+    `(async () => {\n${scopeExample}\n})()`,
+    {
+      scopeReceipt: { approval_id: approvalId, task_id: TASK, item_id: ITEM },
+      startApproval: APPROVAL,
+      expectedTask: TASK,
+      expectedItem: ITEM,
+      tools: {
+        mcp__threadlane__ordinary_review_notice: async (args) => notice.push(plain(args)),
+      },
+    }
+  );
+  await assert.rejects(runScopeExample("different-approval"), /Review scope and start receipt differ/);
+  assert.deepEqual(notice, []);
+  await runScopeExample(APPROVAL);
+  assert.deepEqual(notice, [{ approval_id: APPROVAL }]);
+
+  const read = guideExample("read-notice");
+  const complete = guideExample("record-decision");
+  assert.equal(read, closureExample("read-notice"), "read wrappers are identical");
+  assert.equal(complete, closureExample("record-decision"), "complete wrappers are identical");
   assert.match(guide, /ORDINARY-WORKER-CLOSURE\.md#cold-recovery-only-after-origin_missing/);
-  for (const block of [...guideBlocks, closureBlocks[3]]) {
+  for (const block of [guideExample("prepare-origin"), read, complete, closureExample("recover-origin")]) {
     assert.ok(!block.includes("const same=(a,b)=>"), "comparisons remain readable");
     assert.ok(!block.includes("const checked=r=>"), "envelope checks remain readable");
   }
   assert.match(guide, /#### Guarded Done after semantic review/);
-  assert.match(guide, /do not look up or construct that underlying tool schema/);
-  assert.ok(!guideBlocks[1].includes("APPROVED_TASK_CONTEXT"));
-  assert.ok(!guideBlocks[1].includes("ACCEPTANCE_CONTEXT"));
-  assert.equal((guideBlocks[2].match(/REVIEW_DECISION/g) || []).length, 1);
-  assert.ok(guideBlocks[1].includes("new Function(bootstrap)"));
-  assert.ok(guideBlocks[2].includes("new Function(bootstrap)"));
-  assert.ok(guideBlocks[2].includes("compact: true"));
-  assert.ok(Buffer.byteLength(guideBlocks[2], "utf8") <= 1100, "decision program stays compact");
+  assert.match(complete, /await client\.accept\(decision\)/);
+  assert.ok(!complete.includes("backlog_worker_complete"));
+  assert.ok(!read.includes("APPROVED_TASK_CONTEXT"));
+  assert.ok(!read.includes("ACCEPTANCE_CONTEXT"));
+  assert.equal((complete.match(/REVIEW_DECISION/g) || []).length, 1);
+  assert.ok(read.includes("new Function(bootstrap)"));
+  assert.ok(complete.includes("new Function(bootstrap)"));
+  assert.ok(complete.includes("compact: true"));
+  assert.ok(Buffer.byteLength(complete, "utf8") <= 1100, "decision program stays compact");
   assert.ok(bootstrapSource.includes("createOrdinaryNativeClient"));
   assert.ok(bootstrapSource.includes("source_verified"));
-  assert.ok(!guideBlocks[1].includes("backlog_worker_complete"));
-  assert.ok(!guideBlocks[2].includes("backlog_worker_start"));
+  assert.ok(!read.includes("backlog_worker_complete"));
+  assert.ok(!complete.includes("backlog_worker_start"));
   for (const [label, block] of [
-    ["read", guideBlocks[1]],
-    ["complete", guideBlocks[2]]
+    ["read", read],
+    ["complete", complete]
   ]) {
     assert.ok(
       Buffer.byteLength(block, "utf8") <= 3000,
@@ -3645,10 +3651,7 @@ function makeDoneReceipt(
 // The public notice recipe is tested independently of the legacy wrapper above.
 function makeRecoveredGuide() {
   const env = makeGuideEnvironment();
-  const document = fs.readFileSync(path.join(here, "../../../docs/MCP-OPERATING-GUIDE.md"), "utf8");
-  const blocks = [...document.matchAll(/```js\n([\s\S]*?)```/g)].map((match) => match[1]);
   const block = legacyPublicNoticeBlock;
-  blocks[2] = legacyPublicCompleteBlock;
   let context = {
     execution: clone(START_EXECUTION),
     acceptance_condition: "bounded condition", delivery_description: "bounded delivery",
@@ -3686,7 +3689,7 @@ function makeRecoveredGuide() {
   const runComplete = async (activeTools = tools, overrideAcceptance = {}) => {
     selectedReadId = overrideAcceptance.read_id || JSON.parse(env.texts.at(-1)).read_id;
     return vm.runInNewContext(
-    `(async () => {\n${blocks[2]}\n})()`, {
+    `(async () => {\n${legacyPublicCompleteBlock}\n})()`, {
       tools: activeTools,
       load: (key) => env.stored.has(key) ? JSON.parse(env.stored.get(key)) : undefined,
       store: async (key, value) => { env.stored.set(key, JSON.stringify(value)); },
@@ -4197,11 +4200,15 @@ test("legacy observation with no recorded source is not projected as a checked o
 
 function makeVerifiedBootstrapGuide() {
   const env = makeGuideEnvironment();
-  const guide = fs.readFileSync(path.join(here, "../../../docs/MCP-OPERATING-GUIDE.md"), "utf8");
-  const blocks = [...guide.matchAll(/```js\n([\s\S]*?)```/g)].map((match) => match[1]);
-  const contract = fs.readFileSync(path.join(here, "../../../docs/ORDINARY-WORKER-CLOSURE.md"), "utf8");
-  const contractBlocks = [...contract.matchAll(/```js\n([\s\S]*?)```/g)].map((match) => match[1]);
-  blocks.push(contractBlocks[3], contractBlocks[4]);
+  const guideExample = readExamples(guidePath);
+  const closureExample = readExamples(closurePath);
+  const examples = {
+    "prepare-origin": guideExample("prepare-origin"),
+    "read-notice": guideExample("read-notice"),
+    "record-decision": guideExample("record-decision"),
+    "recover-origin": closureExample("recover-origin"),
+    "complete-legacy": closureExample("complete-legacy")
+  };
   const origin = {schema_version: 1, binding_id: CONTROL, thread_id: "thread-original",
     project_root: "/project", cli_package: "/trusted", context_path: "/private/context",
     context_router_executable: "/trusted/bin/threadlane-context", context_sha256: "1".repeat(64),
@@ -4265,8 +4272,8 @@ function makeVerifiedBootstrapGuide() {
     store: async (key, value) => env.stored.set(key, JSON.stringify(value)),
     text: (value) => env.texts.push(value), APPROVAL_ID: APPROVAL, NOTICE_APPROVAL_ID: APPROVAL, ...vars
   });
-  const run = (block, vars = {}) => runCode(blocks[block], vars);
-  const runLegacyNotice = () => runCode(blocks[1].replace(", bootstrap_source: bootstrap", ""));
+  const run = (id, vars = {}) => runCode(examples[id], vars);
+  const runLegacyNotice = () => runCode(examples["read-notice"].replace(", bootstrap_source: bootstrap", ""));
   return {env, origin, order, run, runLegacyNotice, completedArgs,
     setOrigin: (v) => {activeOrigin = v;}, setSource: (v) => {sourceOverride = v;},
     setBootstrap: (v) => {bootstrapOverride = v;}, setProof: (v) => {proofOverride = v;},
@@ -4311,8 +4318,8 @@ function configurePreservationInspection(f, sourceReport) {
 test("required source preservation remains undecided when no source scan was requested", async () => {
   const f = makeVerifiedBootstrapGuide();
   configurePreservationInspection(f);
-  await f.run(0);
-  await f.run(1);
+  await f.run("prepare-origin");
+  await f.run("read-notice");
   const ready = JSON.parse(f.env.texts.at(-1));
   assert.equal(ready.status, "ready_for_semantic_review");
   assert.match(ready.semantic_review.acceptance_condition, /preserve the original SPEC\.md and STATUS\.txt/);
@@ -4337,8 +4344,8 @@ test("a clean current source scan with no named files does not attest the earlie
     f.env.calls.inspect += 1;
     return {exit_code: 0, output: JSON.stringify({...physical, source: sourceReport})};
   };
-  await f.run(0);
-  await f.run(1, {NOTICE_SOURCE_OPTIONS: {source_files: []}});
+  await f.run("prepare-origin");
+  await f.run("read-notice", {NOTICE_SOURCE_OPTIONS: {source_files: []}});
   const ready = JSON.parse(f.env.texts.at(-1));
   assert.equal(ready.review_evidence.source.status, "observed");
   assert.equal(ready.review_evidence.source.clean_at_base, true);
@@ -4359,8 +4366,8 @@ test("previously read originals and a matching pre-start baseline support a sepa
     files: Object.keys(originalText).map((name) => ({path: name, sha256: baseline.files[name],
       base_sha256: baseline.files[name], matches_base: true}))};
   const rawInspection = configurePreservationInspection(f, sourceReport);
-  await f.run(0);
-  await f.run(1, {NOTICE_SOURCE_OPTIONS: {source_files: Object.keys(originalText)}});
+  await f.run("prepare-origin");
+  await f.run("read-notice", {NOTICE_SOURCE_OPTIONS: {source_files: Object.keys(originalText)}});
   const ready = JSON.parse(f.env.texts.at(-1));
   assert.equal(ready.status, "ready_for_semantic_review");
   assert.equal(f.env.calls.ack, 1);
@@ -4389,7 +4396,7 @@ test("previously read originals and a matching pre-start baseline support a sepa
   assert.deepEqual(observation.report.physical, ready.physical);
   assert.deepEqual(JSON.parse(observation.evidence.inspect.output), rawInspection);
   const reason = "STATUS.txt is the required 12 bytes; the original specification and status match the clean starting baseline.";
-  await f.run(2, {REVIEW_DECISION: {read_id: ready.read_id, verdict: "accept", reason}});
+  await f.run("record-decision", {REVIEW_DECISION: {read_id: ready.read_id, verdict: "accept", reason}});
   assert.equal(f.env.calls.inspect, 1, "the decision needs no second physical or source inspection");
   assert.equal(f.env.calls.complete, 1);
   const args = f.completedArgs[0], done = JSON.parse(f.env.texts.at(-1));
@@ -4404,9 +4411,9 @@ test("previously read originals and a matching pre-start baseline support a sepa
 
 test("current bootstrap checks exact bytes before the real ordered read and separate Done", async () => {
   const f = makeVerifiedBootstrapGuide();
-  await f.run(0);
+  await f.run("prepare-origin");
   const before = clone(f.env.calls);
-  await f.run(1);
+  await f.run("read-notice");
   const report = JSON.parse(f.env.texts.at(-1));
   assert.equal(report.status, "ready_for_semantic_review");
   assert.equal(report.client_verification.verified, true);
@@ -4417,7 +4424,7 @@ test("current bootstrap checks exact bytes before the real ordered read and sepa
   assert.equal(f.env.calls.result, before.result + 1); assert.equal(f.env.calls.inspect, before.inspect + 1);
   assert.equal(f.env.calls.complete, 0);
   const decision = {read_id: report.read_id, verdict: "accept", reason: "The physical file meets the condition."};
-  await f.run(2, {REVIEW_DECISION: decision});
+  await f.run("record-decision", {REVIEW_DECISION: decision});
   const done = JSON.parse(f.env.texts.at(-1));
   assert.equal(done.status, "done"); assert.equal(done.read_id, report.read_id);
   assert.equal(done.client_verification.source_sha256, SOURCE_SHA256);
@@ -4434,14 +4441,14 @@ test("current bootstrap checks exact bytes before the real ordered read and sepa
   assert.equal(evidence.physical_sha256, crypto.createHash("sha256").update(stable(observation.report.physical)).digest("hex"));
   assert.equal(evidence.criteria_sha256, crypto.createHash("sha256").update(stable(observation.semantic_review)).digest("hex"));
   assert.deepEqual(observation.semantic_review, report.semantic_review);
-  await f.run(2, {REVIEW_DECISION: decision});
+  await f.run("record-decision", {REVIEW_DECISION: decision});
   assert.equal(JSON.parse(f.env.texts.at(-1)).read_id, report.read_id);
   assert.equal(f.env.calls.complete, 1, "validated replay never repeats guarded completion");
 });
 
 test("the pre-start recipe retains the original origin before a separate starter acts", async () => {
   const f = makeVerifiedBootstrapGuide();
-  await f.run(0);
+  await f.run("prepare-origin");
   const printed = JSON.parse(f.env.texts.at(-1));
   const retained = JSON.parse(f.env.stored.get(`threadlane/closures/${APPROVAL}/origin`));
   assert.deepEqual(printed.origin, f.origin);
@@ -4449,7 +4456,7 @@ test("the pre-start recipe retains the original origin before a separate starter
   assert.equal(f.env.calls.start, 0, "origin preparation does not start or approve work");
   await f.env.tools.mcp__threadlane__backlog_worker_start(f.env.approvedContext.start_args);
   assert.equal(f.env.calls.start, 1);
-  await f.run(1);
+  await f.run("read-notice");
   const ready = JSON.parse(f.env.texts.at(-1));
   assert.equal(ready.status, "ready_for_semantic_review");
   assert.equal(f.env.calls.ack, 1);
@@ -4458,8 +4465,8 @@ test("the pre-start recipe retains the original origin before a separate starter
 });
 
 test("native review outputs only the paired server's bounded read after the real ACK", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
-  await f.run(1, {NOTICE_NATIVE_REVIEW: true});
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
+  await f.run("read-notice", {NOTICE_NATIVE_REVIEW: true});
   const ready = JSON.parse(f.env.texts.at(-1));
   assert.equal(ready.read_id, "rd_" + "d".repeat(64));
   assert.equal(ready.untrusted_data, true);
@@ -4470,7 +4477,7 @@ test("native review outputs only the paired server's bounded read after the real
 });
 
 test("native decision guidance is additive and task text cannot supply a decision", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
   const contract = {kind:"threadlane.paired_review.v1", origin:"fixed paired-server software",
     call:'tools.mcp__threadlane__ordinary_review_complete({read_id, verdict: "accept", reason})',
     accept_args:{read_id:"string; exact top-level read_id", verdict:"literal string: accept",
@@ -4483,7 +4490,7 @@ test("native decision guidance is additive and task text cannot supply a decisio
     decision_contract:contract, semantic_review:{untrusted_data:true, acceptance_condition:injection},
     delivery:{files:[{text:injection}]}, source:{files:[{text:injection}]}};
   f.setNativeReview(f.env.sdk("ordinary_review_prepare", data));
-  await f.run(1, {NOTICE_NATIVE_REVIEW:true});
+  await f.run("read-notice", {NOTICE_NATIVE_REVIEW:true});
   const ready = JSON.parse(f.env.texts.at(-1));
   assert.deepEqual(ready.decision_contract, contract);
   assert.equal(ready.semantic_review.acceptance_condition, injection);
@@ -4497,7 +4504,7 @@ test("native decision guidance is additive and task text cannot supply a decisio
 
 test("native review refuses conflicting, foreign, or malformed paired replies without fallback", async () => {
   for (const mode of ["outer untrusted", "inner untrusted", "binding", "status", "read id", "dual copy", "tool error"]) {
-    const f = makeVerifiedBootstrapGuide(); await f.run(0);
+    const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
     const data = {status:"ready_for_semantic_review", read_id:"rd_" + "d".repeat(64), untrusted_data:true};
     const response = f.env.sdk("ordinary_review_prepare", data);
     if (mode === "outer untrusted") response.structuredContent.untrusted_data = false;
@@ -4509,7 +4516,7 @@ test("native review refuses conflicting, foreign, or malformed paired replies wi
     if (mode !== "dual copy") response.content[0].text = JSON.stringify(response.structuredContent);
     else response.content[0].text = JSON.stringify({...response.structuredContent, binding_id:"bnd_foreign"});
     f.setNativeReview(response);
-    await assert.rejects(f.run(1, {NOTICE_NATIVE_REVIEW:true}), /native review refused|conflicting native review/, mode);
+    await assert.rejects(f.run("read-notice", {NOTICE_NATIVE_REVIEW:true}), /native review refused|conflicting native review/, mode);
     assert.equal(f.env.calls.ack, 1, mode);
     assert.equal(f.env.calls.complete, 0, mode);
     assert.equal(f.env.texts.length, 1, `${mode}: no legacy fallback was printed`);
@@ -4517,39 +4524,39 @@ test("native review refuses conflicting, foreign, or malformed paired replies wi
 });
 
 test("native review rejects a second source-scope input before pulling events", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
-  await assert.rejects(f.run(1, {NOTICE_NATIVE_REVIEW:true, NOTICE_SOURCE_OPTIONS:{source_files:["foreign.txt"]}}),
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
+  await assert.rejects(f.run("read-notice", {NOTICE_NATIVE_REVIEW:true, NOTICE_SOURCE_OPTIONS:{source_files:["foreign.txt"]}}),
     /native source scope is frozen/);
   assert.equal(f.env.calls.pull, 0);
   assert.equal(f.env.calls.ack, 0);
 });
 
 test("current bootstrap rejects a changed immutable observation before guarded completion", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0); await f.run(1);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin"); await f.run("read-notice");
   const readId = JSON.parse(f.env.texts.at(-1)).read_id;
   const key = `threadlane/closures/${APPROVAL}/threadlane/closure-reads/${readId}`;
   const observation = JSON.parse(f.env.stored.get(key));
   observation.report.physical.files[0].text = "changed after review";
   f.env.stored.set(key, JSON.stringify(observation));
-  await assert.rejects(f.run(2, {REVIEW_DECISION: {read_id: readId, verdict: "accept", reason: "checked"}}), /immutable ready observation is missing or changed/);
+  await assert.rejects(f.run("record-decision", {REVIEW_DECISION: {read_id: readId, verdict: "accept", reason: "checked"}}), /immutable ready observation is missing or changed/);
   assert.equal(f.env.calls.complete, 0);
 });
 
 test("legacy bootstrap callers ACK successfully and retain their original completion path", async () => {
   const f = makeVerifiedBootstrapGuide();
-  await f.run(0);
+  await f.run("prepare-origin");
   await f.runLegacyNotice();
   const ready = JSON.parse(f.env.texts.at(-1));
   assert.equal(ready.status, "ready_for_semantic_review");
   assert.equal(f.env.calls.ack, 1);
   assert.equal(f.env.stored.has(`threadlane/closure-ready/${ready.read_id}`), false);
-  await f.run(4, {ACCEPTANCE_CONTEXT: {...f.env.acceptanceContext, read_id: ready.read_id}});
+  await f.run("complete-legacy", {ACCEPTANCE_CONTEXT: {...f.env.acceptanceContext, read_id: ready.read_id}});
   assert.equal(JSON.parse(f.env.texts.at(-1)).status, "done");
   assert.equal(f.env.calls.complete, 1);
 });
 
 test("compact decision requires an explicit positive verdict and a bounded nonblank reason", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0); await f.run(1);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin"); await f.run("read-notice");
   const read_id = JSON.parse(f.env.texts.at(-1)).read_id;
   for (const decision of [
     {read_id, verdict: "reject", reason: "file differs"},
@@ -4559,14 +4566,14 @@ test("compact decision requires an explicit positive verdict and a bounded nonbl
     {read_id, verdict: "accept", reason: "x".repeat(2049)},
     {read_id, verdict: "accept", reason: "checked", evidence: "fabricated"}
   ]) {
-    await assert.rejects(f.run(2, {REVIEW_DECISION: decision}));
+    await assert.rejects(f.run("record-decision", {REVIEW_DECISION: decision}));
     assert.equal(f.env.calls.complete, 0);
   }
 });
 
 test("compact entry refuses missing, tampered, foreign or conflicting ready proofs before completion", async () => {
   for (const mode of ["missing", "read", "origin", "bootstrap", "source", "criteria", "error", "extra", "structured", "structured_snake", "text"]) {
-    const f = makeVerifiedBootstrapGuide(); await f.run(0); await f.run(1);
+    const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin"); await f.run("read-notice");
     const read_id = JSON.parse(f.env.texts.at(-1)).read_id;
     const key = `threadlane/closure-ready/${read_id}`;
     const ready = JSON.parse(f.env.stored.get(key));
@@ -4587,14 +4594,14 @@ test("compact entry refuses missing, tampered, foreign or conflicting ready proo
     if (mode === "structured") f.setProof({structuredContent: {unexpected: true}, content: [text]});
     if (mode === "structured_snake") f.setProof({structured_content: {unexpected: true}, content: [text]});
     if (mode === "text") f.setProof({content: [{type: "text", text: "incorrect"}]});
-    await assert.rejects(f.run(2, {REVIEW_DECISION: {read_id, verdict: "accept", reason: "checked"}}), mode);
+    await assert.rejects(f.run("record-decision", {REVIEW_DECISION: {read_id, verdict: "accept", reason: "checked"}}), mode);
     assert.equal(f.env.calls.complete, 0, mode);
   }
 });
 
 test("compact Done checks both durable attestations and never replays an uncertain effect", async () => {
   for (const field of ["item_note", "item_evidence", "execution_note", "execution_evidence", "unknown"]) {
-    const f = makeVerifiedBootstrapGuide(); await f.run(0); await f.run(1);
+    const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin"); await f.run("read-notice");
     const read_id = JSON.parse(f.env.texts.at(-1)).read_id;
     const decision = {read_id, verdict: "accept", reason: "  Checked the actual text.  "};
     f.setCompletion((receipt) => {
@@ -4605,8 +4612,8 @@ test("compact Done checks both durable attestations and never replays an uncerta
       if (field === "execution_evidence") receipt.data.completion.execution.completion.acceptance_evidence = "different";
       return receipt;
     });
-    await assert.rejects(f.run(2, {REVIEW_DECISION: decision}), /receipt differs from semantic decision|outcome unknown/);
-    await assert.rejects(f.run(2, {REVIEW_DECISION: decision}), /receipt differs from semantic decision|outcome is unknown/);
+    await assert.rejects(f.run("record-decision", {REVIEW_DECISION: decision}), /receipt differs from semantic decision|outcome unknown/);
+    await assert.rejects(f.run("record-decision", {REVIEW_DECISION: decision}), /receipt differs from semantic decision|outcome is unknown/);
     assert.equal(f.env.calls.complete, 1, field);
     assert.equal(f.completedArgs[0].acceptance_note, decision.reason, "reason is not normalized");
   }
@@ -4614,11 +4621,11 @@ test("compact Done checks both durable attestations and never replays an uncerta
 
 test("Done notice reconciles an unknown compact intent only against the same durable decision", async () => {
   for (const mode of ["matching", "different", "no retained intent"]) {
-    const f = makeVerifiedBootstrapGuide(); await f.run(0); await f.run(1);
+    const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin"); await f.run("read-notice");
     const read_id = JSON.parse(f.env.texts.at(-1)).read_id;
     const decision = {read_id, verdict: "accept", reason: "checked the physical file"};
     f.setCompletion(() => {throw new Error("lost reply");});
-    await assert.rejects(f.run(2, {REVIEW_DECISION: decision}), /outcome unknown/);
+    await assert.rejects(f.run("record-decision", {REVIEW_DECISION: decision}), /outcome unknown/);
     const observation = JSON.parse(f.env.stored.get(`threadlane/closures/${APPROVAL}/threadlane/closure-reads/${read_id}`));
     const completion = makeDoneReceipt(observation.report).data.completion;
     const args = f.completedArgs[0];
@@ -4633,10 +4640,10 @@ test("Done notice reconciles an unknown compact intent only against the same dur
       item_snapshot: {item_id: ITEM, revision: completion.item.revision, status: "done", current_execution_ref: EXEC}});
     if (mode === "different") {
       const before = f.env.calls.ack;
-      await assert.rejects(f.run(1), /retained completion intent conflicts with durable semantic decision/);
+      await assert.rejects(f.run("read-notice"), /retained completion intent conflicts with durable semantic decision/);
       assert.equal(f.env.calls.ack, before);
     } else {
-      await f.run(1);
+      await f.run("read-notice");
       assert.equal(JSON.parse(f.env.texts.at(-1)).status, "done");
     }
     assert.equal(f.env.calls.complete, 1, "reconciliation never repeats the effect");
@@ -4644,10 +4651,10 @@ test("Done notice reconciles an unknown compact intent only against the same dur
 });
 
 test("legacy command keys with the compact prefix keep their original recovery behavior", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0); await f.runLegacyNotice();
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin"); await f.runLegacyNotice();
   const read_id = JSON.parse(f.env.texts.at(-1)).read_id;
   f.setCompletion(() => {throw new Error("lost reply");});
-  await assert.rejects(f.run(4, {ACCEPTANCE_CONTEXT: {...f.env.acceptanceContext,
+  await assert.rejects(f.run("complete-legacy", {ACCEPTANCE_CONTEXT: {...f.env.acceptanceContext,
     read_id, command_key: "ordinary-done:my-approval"}}), /outcome unknown/);
   const observation = JSON.parse(f.env.stored.get(`threadlane/closures/${APPROVAL}/threadlane/closure-reads/${read_id}`));
   const completion = makeDoneReceipt(observation.report).data.completion;
@@ -4662,12 +4669,12 @@ test("legacy command keys with the compact prefix keep their original recovery b
 
 test("current bootstrap refuses changed origin and changed source before any effect", async () => {
   for (const mode of ["origin", "source", "bootstrap"]) {
-    const f = makeVerifiedBootstrapGuide(); await f.run(0);
+    const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
     if (mode === "origin") f.setOrigin({...f.origin, binding_id: "bnd_foreign"});
     if (mode === "source") f.setSource(source + "\nthrow new Error('untrusted source ran')");
     if (mode === "bootstrap") f.setBootstrap(bootstrapSource + "\nthrow new Error('untrusted bootstrap ran')");
     const before = clone(f.env.calls);
-    await assert.rejects(f.run(1), /origin mismatch|source mismatch|bootstrap mismatch/);
+    await assert.rejects(f.run("read-notice"), /origin mismatch|source mismatch|bootstrap mismatch/);
     assert.equal(f.env.calls.pull, before.pull); assert.equal(f.env.calls.ack, before.ack);
     assert.equal(f.env.calls.result, before.result); assert.equal(f.env.calls.inspect, before.inspect);
     assert.equal(f.env.calls.complete, before.complete);
@@ -4675,70 +4682,70 @@ test("current bootstrap refuses changed origin and changed source before any eff
 });
 
 test("current bootstrap recovers after storage loss only with its original continuity receipt", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
   f.env.stored.clear();
-  await f.run(3, {CLOSURE_ORIGIN: clone(f.origin)});
+  await f.run("recover-origin", {CLOSURE_ORIGIN: clone(f.origin)});
   assert.equal(JSON.parse(f.env.texts.at(-1)).status, "origin_restored");
-  await f.run(1);
+  await f.run("read-notice");
   assert.equal(JSON.parse(f.env.texts.at(-1)).status, "ready_for_semantic_review");
   assert.deepEqual(JSON.parse(f.env.stored.get(`threadlane/closures/${APPROVAL}/origin`)), f.origin);
 });
 
 test("current bootstrap accepts the same cold receipt with reordered object keys", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
   f.env.stored.clear();
   const reordered = Object.fromEntries(Object.entries(f.origin).reverse());
-  await f.run(3, {CLOSURE_ORIGIN: reordered});
-  await f.run(1);
+  await f.run("recover-origin", {CLOSURE_ORIGIN: reordered});
+  await f.run("read-notice");
   assert.equal(JSON.parse(f.env.texts.at(-1)).status, "ready_for_semantic_review");
 });
 
 test("supplied original receipt cannot be shadowed by a foreign retained receipt", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
   const foreign = {...f.origin, binding_id: "bnd_foreign"};
   f.env.stored.set(`threadlane/closures/${APPROVAL}/origin`, JSON.stringify(foreign));
   f.setOrigin(foreign);
   const before = clone(f.env.calls);
-  await assert.rejects(f.run(1, {CLOSURE_ORIGIN: clone(f.origin)}), /retained closure origin conflicts/);
+  await assert.rejects(f.run("read-notice", {CLOSURE_ORIGIN: clone(f.origin)}), /retained closure origin conflicts/);
   assert.equal(f.env.calls.pull, before.pull); assert.equal(f.env.calls.ack, before.ack);
   assert.equal(f.env.calls.result, before.result); assert.equal(f.env.calls.inspect, before.inspect);
 });
 
 test("warm notice uses its retained origin without a copied receipt", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
-  await f.run(1);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
+  await f.run("read-notice");
   assert.equal(JSON.parse(f.env.texts.at(-1)).status, "ready_for_semantic_review");
   assert.equal(f.env.calls.ack, 1);
 });
 
 test("warm notice reports missing origin without contacting any tool", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
   f.env.stored.delete(`threadlane/closures/${APPROVAL}/origin`);
   const before = clone(f.env.calls), order = [...f.order];
-  await f.run(1);
+  await f.run("read-notice");
   assert.deepEqual(JSON.parse(f.env.texts.at(-1)), {status: "origin_missing", approval_id: APPROVAL});
   assert.deepEqual(f.order, order);
   assert.deepEqual(f.env.calls, before);
 });
 
 test("warm notice never uses an explicitly supplied receipt as a fallback", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
   const key = `threadlane/closures/${APPROVAL}/origin`;
   f.env.stored.delete(key);
   const before = clone(f.env.calls), order = [...f.order];
-  await assert.rejects(f.run(1, {CLOSURE_ORIGIN: clone(f.origin)}), /retained closure origin conflicts/);
+  await assert.rejects(f.run("read-notice", {CLOSURE_ORIGIN: clone(f.origin)}), /retained closure origin conflicts/);
   assert.equal(f.env.stored.has(key), false);
   assert.deepEqual(f.order, order);
   assert.deepEqual(f.env.calls, before);
 });
 
 test("a copied warm receipt missing project_root refuses before all effects", async () => {
-  const f = makeVerifiedBootstrapGuide(); await f.run(0);
+  const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
   const copied = clone(f.origin); delete copied.project_root;
   assert.equal(Object.keys(f.origin).length, 14);
   assert.equal(Object.keys(copied).length, 13);
   const before = clone(f.env.calls), order = [...f.order];
-  await assert.rejects(f.run(1, {CLOSURE_ORIGIN: copied}), /retained closure origin conflicts/);
+  await assert.rejects(f.run("read-notice", {CLOSURE_ORIGIN: copied}), /retained closure origin conflicts/);
   assert.deepEqual(f.order, order);
   assert.deepEqual(f.env.calls, before);
   assert.deepEqual(JSON.parse(f.env.stored.get(`threadlane/closures/${APPROVAL}/origin`)), f.origin);
@@ -4747,12 +4754,12 @@ test("a copied warm receipt missing project_root refuses before all effects", as
 test("explicit conflicting origin refuses during preparation and Done", async () => {
   const f = makeVerifiedBootstrapGuide();
   const foreign = {...f.origin, binding_id: "bnd_foreign"};
-  await assert.rejects(f.run(0, {CLOSURE_ORIGIN: foreign}), /closure origin conflicts/);
+  await assert.rejects(f.run("prepare-origin", {CLOSURE_ORIGIN: foreign}), /closure origin conflicts/);
   assert.equal(f.env.stored.has(`threadlane/closures/${APPROVAL}/origin`), false);
-  await f.run(0); await f.run(1);
+  await f.run("prepare-origin"); await f.run("read-notice");
   const readId = JSON.parse(f.env.texts.at(-1)).read_id;
   const order = [...f.order], before = clone(f.env.calls);
-  await assert.rejects(f.run(2, {CLOSURE_ORIGIN: foreign,
+  await assert.rejects(f.run("record-decision", {CLOSURE_ORIGIN: foreign,
     REVIEW_DECISION: {read_id: readId, verdict: "accept", reason: "checked"}}), /missing or conflicting ready observation/);
   assert.deepEqual(f.order, order);
   assert.deepEqual(f.env.calls, before);
@@ -4761,14 +4768,14 @@ test("explicit conflicting origin refuses during preparation and Done", async ()
 
 test("cold origin recovery rejects partial, foreign, and conflicting receipts without effects", async () => {
   for (const mode of ["partial", "foreign", "conflicting retained"]) {
-    const f = makeVerifiedBootstrapGuide(); await f.run(0);
+    const f = makeVerifiedBootstrapGuide(); await f.run("prepare-origin");
     const key = `threadlane/closures/${APPROVAL}/origin`, supplied = clone(f.origin);
     if (mode === "partial") delete supplied.project_root;
     if (mode === "foreign") supplied.binding_id = "bnd_foreign";
     if (mode !== "conflicting retained") f.env.stored.delete(key);
     else f.env.stored.set(key, JSON.stringify({...f.origin, binding_id: "bnd_retained"}));
     const before = f.env.stored.get(key), counts = clone(f.env.calls);
-    await assert.rejects(f.run(3, {CLOSURE_ORIGIN: supplied}), /origin mismatch|retained closure origin conflicts/);
+    await assert.rejects(f.run("recover-origin", {CLOSURE_ORIGIN: supplied}), /origin mismatch|retained closure origin conflicts/);
     assert.equal(f.env.stored.get(key), before);
     assert.deepEqual(f.env.calls, counts);
   }
