@@ -39,6 +39,9 @@ pub mod advisory_response;
 pub mod antigravity_diagnostics;
 /// Versioned exact-match AGY catalog model variant metadata.
 pub mod antigravity_models;
+/// Private archives and isolated restore of explicitly selected evidence files.
+#[cfg(unix)]
+pub mod archive;
 /// Generic bounded-command execution primitive under isolated Unix process-group supervision.
 pub mod bounded_command;
 /// Narrow diagnostic CLI parser and command runner (`threadlane-worker`).
@@ -65,6 +68,8 @@ pub mod progress_watchdog;
 pub mod provider_health;
 /// Typed worker specification, execution budgets, policy allowlists, and exact argv builders.
 pub mod spec;
+#[cfg(unix)]
+mod storage_inventory;
 /// Incremental NDJSON stream parser, normalized events, and requested-vs-observed evidence checks.
 pub mod stream;
 /// Unix process-group lifecycle supervision and bounded concurrent stream capture.
@@ -96,18 +101,19 @@ pub use fs_safety::{
 };
 pub use git::{
     begin_worktree_job, cleanup_integrated_worktree, cleanup_worktree,
-    ensure_worktree_job_inactive_readonly, evaluate_diff_gate, evaluate_diff_gate_with_limits,
-    evaluate_diff_gate_with_scan_limits, evaluate_diff_gate_with_timeout, execute_worker_task,
-    execute_worker_task_with_health_observer, execute_worker_task_with_observer,
-    inspect_base_commit_path_kind, is_commit_ancestor, is_source_worktree_clean, is_worktree_clean,
-    load_and_verify_manifest, open_existing_private_lock_file,
-    resolve_allowed_write_scopes_at_base, resolve_exact_commit_sha, resolve_exact_tree_sha,
-    run_sanitized_git, run_sanitized_git_allow_nonzero, run_sanitized_git_bytes,
-    sanitize_git_command_env, sanitize_git_command_env_from, validate_exact_40_hex_sha,
-    validate_sha256_hex_digest, BaseCommitPathKind, ChangedPathEntry, CleanupReport,
-    CleanupRequest, DiffChangeKind, DiffGateReport, DiffViolation, DiffViolationKind,
-    IntegratedCleanupReport, IntegratedCleanupRequest, IsolationLevel, SupervisedGitOutput,
-    TaskExecutionReport, WorkAcceptanceState, WorkAreaOwnershipMarker, WorktreeJobGuard,
+    cleanup_worktree_with_protected_roots, ensure_worktree_job_inactive_readonly,
+    evaluate_diff_gate, evaluate_diff_gate_with_limits, evaluate_diff_gate_with_scan_limits,
+    evaluate_diff_gate_with_timeout, execute_worker_task, execute_worker_task_with_health_observer,
+    execute_worker_task_with_observer, inspect_base_commit_path_kind, is_commit_ancestor,
+    is_source_worktree_clean, is_worktree_clean, load_and_verify_manifest,
+    open_existing_private_lock_file, resolve_allowed_write_scopes_at_base,
+    resolve_exact_commit_sha, resolve_exact_tree_sha, run_sanitized_git,
+    run_sanitized_git_allow_nonzero, run_sanitized_git_bytes, sanitize_git_command_env,
+    sanitize_git_command_env_from, validate_exact_40_hex_sha, validate_sha256_hex_digest,
+    worktree_inventory, BaseCommitPathKind, ChangedPathEntry, CleanupReport, CleanupRequest,
+    DiffChangeKind, DiffGateReport, DiffViolation, DiffViolationKind, IntegratedCleanupReport,
+    IntegratedCleanupRequest, IsolationLevel, SupervisedGitOutput, TaskExecutionReport,
+    WorkAcceptanceState, WorkAreaOwnershipMarker, WorktreeInventory, WorktreeJobGuard,
     WorktreeKind, WorktreeManager, WorktreeManifest, CHECKOUTS_SUBDIR,
     DEFAULT_GIT_COMMAND_TIMEOUT_MS, DEFAULT_MAX_DIFF_CHANGED_PATHS, DEFAULT_MAX_GIT_OUTPUT_BYTES,
     DEFAULT_MAX_SCAN_DEPTH, DEFAULT_MAX_SCAN_ENTRIES, MANIFESTS_SUBDIR, MANIFEST_SCHEMA_VERSION,

@@ -1835,6 +1835,106 @@ mod tests {
     }
 
     #[test]
+    fn archive_restore_reproduces_the_original_delivery_receipt_and_file_digest() {
+        use threadlane_workers::archive::{
+            create_evidence_archive, restore_evidence_archive, EvidencePin,
+        };
+
+        let mut fixture = DeliveryFixture::new();
+        fixture.apply_patch();
+        fs::set_permissions(
+            fixture.checkout.join("src/new.rs"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fixture.refresh_terminal_snapshot();
+        let inspection = fixture
+            .inspect()
+            .expect("inspect exact delivery before archiving");
+        let changes = evaluate_diff_gate(&fixture.work_area_root, &fixture.worktree_id)
+            .unwrap()
+            .changed_paths;
+
+        let archive_parent = tempfile::tempdir().unwrap();
+        let archive = archive_parent.path().join("delivery.tla");
+        let restore_parent = tempfile::tempdir().unwrap();
+        fs::set_permissions(archive_parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(restore_parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let source = fixture._tmp.path();
+        let relative = |path: &Path| {
+            path.strip_prefix(source)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let receipt_path = source.join("delivery-receipt.json");
+        let receipt_bytes = serde_json::to_vec(&inspection).unwrap();
+        fs::write(&receipt_path, &receipt_bytes).unwrap();
+        let receipt = EvidencePin {
+            path: relative(&receipt_path),
+            sha256: sha256_hex(&receipt_bytes),
+        };
+        let mut content_bytes = 0;
+        let mut files: Vec<_> = changes
+            .iter()
+            .filter_map(|change| {
+                let entry =
+                    capture_changed_path(&fixture.checkout, change, &mut content_bytes).unwrap();
+                entry.content_sha256.map(|sha256| EvidencePin {
+                    path: relative(&fixture.checkout.join(entry.path)),
+                    sha256,
+                })
+            })
+            .collect();
+        let manifest_bytes = fs::read(&fixture.manifest_path).unwrap();
+        let manifest = EvidencePin {
+            path: relative(&fixture.manifest_path),
+            sha256: sha256_hex(&manifest_bytes),
+        };
+        files.push(manifest.clone());
+
+        let archived = create_evidence_archive(source, &archive, &receipt, &files).unwrap();
+        let checkout = relative(&fixture.checkout);
+        drop(fixture); // Remove the original repository, checkout, manifest and receipt.
+        let restored =
+            restore_evidence_archive(&archive, &archived.archive_sha256, restore_parent.path())
+                .unwrap();
+        let root = restored.restored_to.unwrap();
+        assert_eq!(fs::read(root.join(&receipt.path)).unwrap(), receipt_bytes);
+        assert_eq!(fs::read(root.join(&manifest.path)).unwrap(), manifest_bytes);
+        let restored_inspection: DeliveryInspection =
+            serde_json::from_reader(fs::File::open(root.join(receipt.path)).unwrap()).unwrap();
+        assert_eq!(restored_inspection, inspection);
+
+        let mut restored_bytes = 0;
+        let evidence: Vec<_> = changes
+            .iter()
+            .map(|change| {
+                let entry =
+                    capture_changed_path(&root.join(&checkout), change, &mut restored_bytes)
+                        .unwrap();
+                DeliveryChangedPathEvidence {
+                    path: entry.path,
+                    orig_path: entry.orig_path,
+                    change_kind: entry.change_kind,
+                    presence: if entry.presence == "deleted" {
+                        DeliveryPathPresence::Deleted
+                    } else {
+                        DeliveryPathPresence::RegularFile
+                    },
+                    executable: entry.executable,
+                    size_bytes: entry.size_bytes,
+                    content_sha256: entry.content_sha256,
+                }
+            })
+            .collect();
+        verify_delivery_inspection_evidence(&restored_inspection, &evidence).expect(
+            "restored bytes, identities and modes reproduce exact original delivery digest",
+        );
+    }
+
+    #[test]
     fn terminal_prose_and_timing_do_not_enter_the_result_digest() {
         let fixture = DeliveryFixture::new();
         let baseline = fixture.inspect().expect("inspect baseline");

@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
+mod maintenance;
+pub use maintenance::{
+    cleanup_worktree, cleanup_worktree_with_protected_roots, worktree_inventory, WorktreeInventory,
+};
+
 use crate::error::{CleanupRefusalReason, WorkerError};
 use crate::fs_safety::{
     ensure_platform_supported, ensure_private_dir, open_private_lock_file, read_private_json,
@@ -721,7 +726,7 @@ pub fn begin_worktree_job(
     work_area_root: &Path,
     worktree_id: &str,
 ) -> Result<WorktreeJobGuard, WorkerError> {
-    let mut manifest = load_and_verify_manifest(work_area_root, worktree_id)?;
+    let manifest = load_and_verify_manifest(work_area_root, worktree_id)?;
     let manifests_dir = manifest.work_area_root.join(MANIFESTS_SUBDIR);
     let lock_path = manifests_dir.join(format!("{worktree_id}.lock"));
     let lock_file = open_private_lock_file(&lock_path, "worktree job lock")?;
@@ -734,6 +739,8 @@ pub fn begin_worktree_job(
             detail: "worktree job lock is already held by another active process".to_string(),
         })?;
 
+    let mut manifest = load_and_verify_manifest(work_area_root, worktree_id)?;
+    maintenance::ensure_no_cleanup_intent(&manifests_dir, worktree_id)?;
     if manifest.job_active {
         return Err(WorkerError::CleanupRefused {
             worktree_id: worktree_id.to_string(),
@@ -2042,193 +2049,6 @@ pub async fn execute_worker_task_with_process_observer(
     })
 }
 
-/// Performs explicit, ownership-verified cleanup of a managed worktree.
-///
-/// Refuses cleanup if:
-/// - The private ownership manifest in `<work_area_root>/manifests/<worktree_id>.json` is missing or invalid;
-/// - A worker job is currently active on the worktree (via flock or `job_active` flag);
-/// - The worktree checkout branch or common gitdir does not match the manifest;
-/// - The worktree contains modified, staged, untracked, or committed changes relative to `base_commit`.
-///
-/// Never uses `git worktree remove --force` or `git branch -D`.
-pub fn cleanup_worktree(request: &CleanupRequest) -> Result<CleanupReport, WorkerError> {
-    let manifest = load_and_verify_manifest(&request.work_area_root, &request.worktree_id)?;
-
-    // 1. Refuse if a job is active (manifest flag, live PID, or held flock)
-    if manifest.job_active {
-        return Err(WorkerError::CleanupRefused {
-            worktree_id: manifest.worktree_id,
-            reason: CleanupRefusalReason::ActiveJob,
-            detail: "manifest indicates `job_active == true`".to_string(),
-        });
-    }
-    if let Some(pid) = manifest.active_job_pid.filter(|&pid| is_process_alive(pid)) {
-        return Err(WorkerError::CleanupRefused {
-            worktree_id: manifest.worktree_id,
-            reason: CleanupRefusalReason::ActiveJob,
-            detail: format!("active_job_pid {pid} is still running"),
-        });
-    }
-
-    let manifests_dir = manifest.work_area_root.join(MANIFESTS_SUBDIR);
-    let lock_path = manifests_dir.join(format!("{}.lock", manifest.worktree_id));
-    let lock_file = open_private_lock_file(&lock_path, "worktree job lock")?;
-    lock_file
-        .try_lock_exclusive()
-        .map_err(|_| WorkerError::CleanupRefused {
-            worktree_id: manifest.worktree_id.clone(),
-            reason: CleanupRefusalReason::ActiveJob,
-            detail: "worktree job lock is held by an active process".to_string(),
-        })?;
-
-    // 2. Verify checkout directory still exists and is a non-symlink canonical directory
-    let canonical_checkout =
-        validate_existing_canonical_dir(&manifest.checkout_path, "worktree checkout_path")
-            .map_err(|err| WorkerError::CleanupRefused {
-                worktree_id: manifest.worktree_id.clone(),
-                reason: CleanupRefusalReason::UnexpectedBranchOrOwner,
-                detail: format!("checkout_path validation failed: {err}"),
-            })?;
-    if canonical_checkout != manifest.checkout_path {
-        return Err(WorkerError::CleanupRefused {
-            worktree_id: manifest.worktree_id,
-            reason: CleanupRefusalReason::UnexpectedBranchOrOwner,
-            detail: "checkout_path canonicalization mismatch".to_string(),
-        });
-    }
-
-    // 3. Verify repository ownership (git-common-dir) and checked-out branch name
-    let canonical_common_dir =
-        resolve_repository_common_git_dir(&canonical_checkout).map_err(|err| {
-            WorkerError::CleanupRefused {
-                worktree_id: manifest.worktree_id.clone(),
-                reason: CleanupRefusalReason::UnexpectedBranchOrOwner,
-                detail: format!("failed to resolve worktree git-common-dir: {err}"),
-            }
-        })?;
-    let expected_git_dir =
-        resolve_repository_common_git_dir(&manifest.repository_path).map_err(|err| {
-            WorkerError::CleanupRefused {
-                worktree_id: manifest.worktree_id.clone(),
-                reason: CleanupRefusalReason::UnexpectedBranchOrOwner,
-                detail: format!("failed to resolve expected repository git-common-dir: {err}"),
-            }
-        })?;
-    if canonical_common_dir != expected_git_dir {
-        return Err(WorkerError::CleanupRefused {
-            worktree_id: manifest.worktree_id,
-            reason: CleanupRefusalReason::UnexpectedBranchOrOwner,
-            detail: format!(
-                "worktree git-common-dir `{}` does not belong to repository `{}`",
-                canonical_common_dir.display(),
-                expected_git_dir.display()
-            ),
-        });
-    }
-    if let Some(manifest_common_dir) = manifest
-        .repository_common_git_dir
-        .as_ref()
-        .filter(|&dir| dir != &canonical_common_dir)
-    {
-        return Err(WorkerError::CleanupRefused {
-            worktree_id: manifest.worktree_id,
-            reason: CleanupRefusalReason::UnexpectedBranchOrOwner,
-            detail: format!(
-                "worktree git-common-dir `{}` does not match manifest `{}`",
-                canonical_common_dir.display(),
-                manifest_common_dir.display()
-            ),
-        });
-    }
-
-    let current_branch = run_git(
-        &canonical_checkout,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-    )
-    .map_err(|_| WorkerError::CleanupRefused {
-        worktree_id: manifest.worktree_id.clone(),
-        reason: CleanupRefusalReason::UnexpectedBranchOrOwner,
-        detail: "worktree HEAD is detached or not on expected software branch".to_string(),
-    })?;
-    if current_branch.trim() != manifest.branch_name {
-        return Err(WorkerError::CleanupRefused {
-            worktree_id: manifest.worktree_id,
-            reason: CleanupRefusalReason::UnexpectedBranchOrOwner,
-            detail: format!(
-                "worktree is on branch `{}`, expected `{}`",
-                current_branch.trim(),
-                manifest.branch_name
-            ),
-        });
-    }
-
-    // 4. Refuse if worktree has any dirty, staged, untracked, or ignored files, or HEAD != base_commit
-    let status_out = run_git_bytes_bounded_with_timeout(
-        &canonical_checkout,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignored=matching",
-        ],
-        DEFAULT_MAX_GIT_OUTPUT_BYTES,
-        DEFAULT_GIT_COMMAND_TIMEOUT_MS,
-    )?;
-    if status_out
-        .failure_reason(DEFAULT_MAX_GIT_OUTPUT_BYTES, DEFAULT_GIT_COMMAND_TIMEOUT_MS)
-        .is_some()
-        || !status_out.bytes.is_empty()
-    {
-        return Err(WorkerError::CleanupRefused {
-            worktree_id: manifest.worktree_id,
-            reason: CleanupRefusalReason::DirtyWorktree,
-            detail: concat!(
-                "worktree has uncommitted, untracked, or ignored files; ",
-                "preserving artifacts for review"
-            )
-            .to_string(),
-        });
-    }
-
-    let head_sha = resolve_commit_sha(&canonical_checkout, "HEAD")?;
-    if head_sha != manifest.base_commit {
-        return Err(WorkerError::CleanupRefused {
-            worktree_id: manifest.worktree_id,
-            reason: CleanupRefusalReason::DirtyWorktree,
-            detail: format!(
-                "worktree HEAD `{head_sha}` diverges from base_commit `{}`; preserving for review",
-                manifest.base_commit
-            ),
-        });
-    }
-
-    // 5. Remove worktree and branch cleanly without `--force` or `-D`
-    let checkout_str = canonical_checkout
-        .to_str()
-        .ok_or_else(|| WorkerError::InvalidSpec("checkout_path must be valid UTF-8".to_string()))?;
-    run_git(
-        &manifest.repository_path,
-        &["worktree", "remove", "--", checkout_str],
-    )?;
-    run_git(
-        &manifest.repository_path,
-        &["branch", "-d", "--", &manifest.branch_name],
-    )?;
-
-    let _ = fs::remove_file(&manifest.manifest_path);
-    let _ = lock_file.unlock();
-    let _ = fs::remove_file(&lock_path);
-
-    Ok(CleanupReport {
-        worktree_id: manifest.worktree_id,
-        kind: manifest.kind,
-        removed_checkout_path: canonical_checkout,
-        removed_branch_name: manifest.branch_name,
-        removed_manifest_path: manifest.manifest_path,
-    })
-}
-
 /// Performs explicit, proof-verified cleanup of an owned worktree whose reviewed changes
 /// (`accepted_head_commit`) have been integrated into `expected_target_commit`.
 ///
@@ -2282,6 +2102,16 @@ pub fn cleanup_integrated_worktree(
             reason: CleanupRefusalReason::ActiveJob,
             detail: "worktree job lock is held by an active process".to_string(),
         })?;
+
+    maintenance::ensure_no_cleanup_intent(&manifests_dir, &request.worktree_id)?;
+    if load_and_verify_manifest(&request.work_area_root, &request.worktree_id)? != manifest {
+        return Err(WorkerError::CleanupRefused {
+            worktree_id: request.worktree_id.clone(),
+            reason: CleanupRefusalReason::UnexpectedBranchOrOwner,
+            detail: "ownership manifest changed before integrated cleanup acquired the job lock"
+                .into(),
+        });
+    }
 
     // 2. Validate proof fields (40-hex commit SHAs, 64-hex review subject digest, receipt IDs).
     let expected_base =
@@ -2596,7 +2426,6 @@ pub fn cleanup_integrated_worktree(
     if branch_out.exit_code == Some(0) {
         let _ = fs::remove_file(&manifest.manifest_path);
         let _ = lock_file.unlock();
-        let _ = fs::remove_file(&lock_path);
 
         Ok(IntegratedCleanupReport {
             worktree_id: manifest.worktree_id,

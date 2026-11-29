@@ -5,11 +5,15 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+#[cfg(unix)]
+use crate::archive::{
+    create_evidence_archive, restore_evidence_archive, verify_evidence_archive, EvidencePin,
+};
 use crate::error::WorkerError;
 use crate::fs_safety::validate_absolute_no_symlink_components;
 use crate::git::{
-    cleanup_worktree, evaluate_diff_gate, execute_worker_task, CleanupRequest, WorkAcceptanceState,
-    WorktreeManager, WorktreeManifest,
+    cleanup_worktree_with_protected_roots, evaluate_diff_gate, execute_worker_task,
+    worktree_inventory, CleanupRequest, WorkAcceptanceState, WorktreeManager, WorktreeManifest,
 };
 use crate::spec::WorkerSpec;
 
@@ -84,6 +88,72 @@ pub enum WorkerCommand {
         /// Owned worktree identifier (`<work_area>/manifests/<worktree_id>.json`).
         #[arg(long)]
         worktree_id: String,
+        /// Canonical root of an open chat to protect. Repeat for each known root.
+        #[arg(long = "protected-root")]
+        protected_roots: Vec<PathBuf>,
+    },
+    /// Preview registered worktrees, local history, and pinned evidence archives without writes.
+    Inventory {
+        /// Absolute source repository path.
+        #[arg(long)]
+        repository: PathBuf,
+        /// Absolute private work-area root associated with the repository.
+        #[arg(long)]
+        work_area: PathBuf,
+        /// Canonical root of an open chat to protect. Repeat for each known root.
+        #[arg(long = "protected-root")]
+        protected_roots: Vec<PathBuf>,
+        /// Existing private archive and independently recorded digest, as ABSOLUTE_PATH=SHA256.
+        #[cfg(unix)]
+        #[arg(long = "verified-archive")]
+        archives: Vec<EvidencePin>,
+        /// Existing directory holding plans.json and, after conversion, plans.sqlite3.
+        #[cfg(unix)]
+        #[arg(long)]
+        plan_store: Option<PathBuf>,
+        /// Existing directory holding approvals.json and, after conversion, approvals.sqlite3.
+        #[cfg(unix)]
+        #[arg(long)]
+        approval_store: Option<PathBuf>,
+    },
+    /// Archive an original receipt and explicitly pinned delivery files.
+    #[cfg(unix)]
+    ArchiveCreate {
+        /// Absolute directory containing the selected inputs.
+        #[arg(long)]
+        source_root: PathBuf,
+        /// Absolute archive filename in an existing private directory outside the source root.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Original receipt as RELATIVE_PATH=SHA256.
+        #[arg(long)]
+        receipt: EvidencePin,
+        /// An evidence file as RELATIVE_PATH=SHA256. Repeat for multiple files.
+        #[arg(long = "file", required = true)]
+        files: Vec<EvidencePin>,
+    },
+    /// Check the exact archive digest and each archived file without writes.
+    #[cfg(unix)]
+    ArchiveVerify {
+        /// Absolute archive filename.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Archive digest recorded at creation.
+        #[arg(long)]
+        sha256: String,
+    },
+    /// Restore receipt and files into a new private directory and verify their hashes.
+    #[cfg(unix)]
+    ArchiveRestore {
+        /// Absolute archive filename.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Archive digest recorded at creation.
+        #[arg(long)]
+        sha256: String,
+        /// Absolute existing private directory in which to allocate the restore directory.
+        #[arg(long)]
+        restore_root: PathBuf,
     },
 }
 
@@ -190,11 +260,84 @@ pub async fn run_cli(cli: WorkerCli) -> Result<(), WorkerError> {
         WorkerCommand::Cleanup {
             work_area,
             worktree_id,
+            protected_roots,
         } => {
-            let report = cleanup_worktree(&CleanupRequest {
-                work_area_root: work_area,
-                worktree_id,
-            })?;
+            let report = cleanup_worktree_with_protected_roots(
+                &CleanupRequest {
+                    work_area_root: work_area,
+                    worktree_id,
+                },
+                &protected_roots,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        WorkerCommand::Inventory {
+            repository,
+            work_area,
+            protected_roots,
+            #[cfg(unix)]
+            archives,
+            #[cfg(unix)]
+            plan_store,
+            #[cfg(unix)]
+            approval_store,
+        } => {
+            let mut report = serde_json::to_value(worktree_inventory(
+                &repository,
+                &work_area,
+                &protected_roots,
+            )?)?;
+            #[cfg(unix)]
+            {
+                let verified = archives.iter().map(|pin| {
+                    verify_evidence_archive(Path::new(&pin.path), &pin.sha256).map(|archive| {
+                        serde_json::json!({
+                            "path": pin.path,
+                            "sha256": archive.archive_sha256,
+                            "evidence_file_count": archive.evidence.files.len(),
+                            "logical_bytes": archive.evidence.receipt.bytes + archive.evidence.files.iter().map(|file| file.bytes).sum::<u64>()
+                        })
+                    })
+                }).collect::<Result<Vec<_>, _>>()?;
+                report["verified_archives"] = serde_json::to_value(verified)?;
+                use crate::storage_inventory::{inspect, Store};
+                if let Some(directory) = plan_store {
+                    report["plan_store"] =
+                        serde_json::to_value(inspect(&directory, Store::Plans)?)?;
+                }
+                if let Some(directory) = approval_store {
+                    report["approval_store"] =
+                        serde_json::to_value(inspect(&directory, Store::Approvals)?)?;
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        #[cfg(unix)]
+        WorkerCommand::ArchiveCreate {
+            source_root,
+            archive,
+            receipt,
+            files,
+        } => {
+            let report = create_evidence_archive(&source_root, &archive, &receipt, &files)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        #[cfg(unix)]
+        WorkerCommand::ArchiveVerify { archive, sha256 } => {
+            let report = verify_evidence_archive(&archive, &sha256)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        #[cfg(unix)]
+        WorkerCommand::ArchiveRestore {
+            archive,
+            sha256,
+            restore_root,
+        } => {
+            let report = restore_evidence_archive(&archive, &sha256, &restore_root)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }

@@ -345,7 +345,8 @@ the supervised stdout drain alongside `NdjsonStreamParser`:
   - Refuses cleanup with `WorkerError::CleanupRefused` when:
     - `MissingOrInvalidManifest`: Work-area marker or manifest is missing, malformed, or
       fails ownership checks.
-    - `ActiveJob`: `job_active == true`, `active_job_pid` is alive, or `.lock` is held.
+    - `ActiveJob`: The job marker, PID or lock shows unresolved use, or the checkout
+      is a protected chat root or a visible process working directory.
     - `UnexpectedBranchOrOwner`: Checkout HEAD is detached, on a different branch, or its
       resolved `git-common-dir` does not match `manifest.repository_path`'s resolved
       `git-common-dir`.
@@ -470,3 +471,58 @@ is expected with the currently observed AGY stream. Printed JSON selects bounded
 known fields rather than copying raw provider prose or command diagnostics.
 Private diagnostics remain available for inspection. This harness does not prove
 native-chat or multi-chat acceptance, and has been tested on Linux/NixOS only.
+
+## Trusted local maintenance
+
+Use the diagnostic CLI from outside the checkout being inspected or retired. Prepare a
+private destination outside the source tree when preserving evidence. Supply the canonical
+working directory of every open chat as a separate protected root. For a repository with
+multiple private work areas, inspect each of those areas separately.
+
+    threadlane-worker inventory --repository /abs/repo --work-area /abs/work-area \
+      --protected-root /abs/open-chat-checkout \
+      --plan-store /abs/plans --approval-store /abs/authority
+
+Inventory reports Git registrations, managed branch counts, unregistered entries in the
+selected work area, and cleanup dispositions. Known open chats, visible same-user Linux
+process working directories, dirty checkouts, unmerged bases and unresolved ownership stay
+protected. A candidate is a snapshot for review. Pass the same protected roots to cleanup,
+which rechecks the selected checkout before changing it. Reported bytes are logical sizes.
+Work-area, checkout, Git and build measurements can overlap and cannot be added to estimate
+space that will be freed. Only Git-ignored top-level target and node_modules directories
+appear as build data. Unknown or incomplete size scans return null.
+
+The optional store arguments inspect existing plan and approval directories. Legacy JSON
+shows the observed record count and the conversion thresholds. Indexed ledgers show marker
+and companion sizes, including any journal, from filesystem metadata. An unrecognized or incomplete layout is reported as uncertain.
+
+    threadlane-worker cleanup --work-area /abs/work-area --worktree-id WORKTREE_ID \
+      --protected-root /abs/open-chat-checkout
+
+General cleanup requires a clean owned checkout whose base is contained in its source
+checkout's current HEAD. It uses Git's unforced checkout removal and deletes the dedicated
+branch only at the verified merged tip. A private cleanup journal preserves the original
+ownership manifest and allows the same command to resume after checkout removal. An absent
+checkout without a matching journal, unexpected branch movement, or inconsistent Git
+registration requires operator reconciliation. The generic command preserves managed
+sessions with dispatch evidence. Use receipt-verified integration cleanup for integrated
+Worker work.
+
+To preserve delivery evidence, obtain SHA-256 pins from the original verified receipt
+and files. Select the ownership manifest or other supporting records explicitly if
+needed. The source root must contain all selected files. The archive and restore parent
+directories must already exist with mode 0700.
+
+    threadlane-worker archive-create --source-root /abs/source \
+      --archive /abs/private/delivery.tla --receipt receipt.json=RECEIPT_SHA256 \
+      --file delivered/result.txt=FILE_SHA256 --file manifest.json=MANIFEST_SHA256
+    threadlane-worker archive-verify --archive /abs/private/delivery.tla --sha256 ARCHIVE_SHA256
+    threadlane-worker archive-restore --archive /abs/private/delivery.tla --sha256 ARCHIVE_SHA256 \
+      --restore-root /abs/private-restore
+
+Keep the archive digest independently. Verification checks the entire archive, and restore
+checks the receipt and each file while writing them into a fresh private directory. Restore
+preserves relative file names, bytes and executable status. When inventory receives
+repeated verified-archive arguments in ABSOLUTE_PATH=SHA256 form, it verifies and totals each
+selected archive. Archives are evidence packages containing only selected files. Git objects,
+branches, runtime databases and full working copies require their own backups.

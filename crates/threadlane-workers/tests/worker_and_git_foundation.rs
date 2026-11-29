@@ -1251,6 +1251,7 @@ printf '{"type":"result","subtype":"success","model":"gemini-4-argon-high","effo
         command: WorkerCommand::Cleanup {
             work_area: env.work_area.clone(),
             worktree_id: task_wt.worktree_id.clone(),
+            protected_roots: Vec::new(),
         },
     })
     .await;
