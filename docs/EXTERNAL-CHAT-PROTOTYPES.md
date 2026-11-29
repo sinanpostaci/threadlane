@@ -1,12 +1,12 @@
 # External chat prototypes
 
 Available through `threadlane external-client` on Linux. These adapters are
-opt-in. The [Codex conversation contract](MINIMAL-CHAT-MVP.md) remains the
-qualified Worker route.
+opt-in. For the normal Codex workflow, see the
+[Codex conversation contract](MINIMAL-CHAT-MVP.md).
 
 | Surface | Available in the prototype | Qualification still required |
 | --- | --- | --- |
-| OpenCode 2.4.2 local server for Desktop | Explicit enrollment, read-only MCP, and an opt-in guarded Worker pilot with open-session pull and ACK | Automatic window focus, push to an idle, busy or closed original chat, and acceptance with a live provider |
+| OpenCode 2.4.2 local server for Desktop | Explicit enrollment, read-only MCP, and an opt-in guarded Worker pilot with open-session pull and ACK. A synthetic project completed delivery with a real Codex CLI Worker. | Automatic window focus from the adapter and push to an idle, busy or closed original chat |
 | Antigravity App 2.35.2 | Passive hook collector for a selected single-workspace project, verified with fixture input | Authenticated App hook capture, hook-to-MCP correlation, an original-chat return path, and Worker acceptance |
 | OpenCode TUI, Antigravity CLI and IDE | No external chat adapter | Separate client qualification |
 
@@ -131,9 +131,18 @@ observation and Codex navigation.
 The adapter leaves the OpenCode local HTTP password out of the supervised
 Worker host environment. OpenCode can be closed while a Worker finishes.
 When the local server resumes with the same endpoint and database file, the
-original chat can retrieve the result by its exact receipt. The adapter
+original chat can retrieve the result by its exact receipt. If the separately
+supervised approval host was also stopped, an operator may need to reopen that
+exact host before reconciling or acknowledging the receipt. The adapter
 provides no offer to bring a window to the foreground and sends no user
 message or paid prompt on behalf of the result.
+
+For a Codex CLI TaskFiles Worker, physical inspection checks the private
+report against the exact approved launch, worktree and process outcome.
+Codex CLI 0.172.0 emitted no runtime model or effort fields in the canary.
+The report independently verified the frozen executable, model and effort
+arguments, TaskFiles permission scope and a complete natural turn.
+See [Codex worker evidence](CODEX-CODER.md).
 
 ## Antigravity App hooks
 
@@ -220,8 +229,24 @@ Those tests use fixtures. Real client qualification is tracked independently:
   replayed without additional Worker invocations. Neither task produced a
   human question event. A supervised busy Worker was cancelled from its own
   chat after a cross-chat cancellation attempt was refused, and its original
-  cancellation reconciled to Blocked. Real provider/model inference remains
-  unqualified.
+  cancellation reconciled to Blocked.
+- A separate real canary used the actual OpenCode 2.4.2 local server, its
+  original session, and a real Codex CLI 0.172.0 Worker with the frozen
+  `gpt-6.2-sol` / `xhigh` launch pin. The OpenCode chat turns were still
+  driven by the deterministic loopback fixture. Two small real Worker attempts
+  were permitted. The first exited before inference because this Codex
+  sandbox failed to mount an existing regular file granted as a literal
+  write target. Its original Blocked receipt was retained. A separate
+  approval granted one output directory after an offline guard check showed
+  it writable and a sibling write refused. That Worker completed one turn.
+  Its only change was the 12-byte `output/STATUS.txt` containing
+  `state=ready` and a newline. The original repository and sibling sentinel
+  were preserved. The original chat reconciled the sole Worker execution for
+  that approval after the host upgrade and a scoped operator restart of the
+  existing approval host. It acknowledged and replayed the same batch and
+  recorded one durable Done with physical digests and an independent
+  acceptance check. Replaying the original completion preserved the Done
+  revision. The Worker emitted zero human question events.
 - The installed Antigravity App 2.35.2 launched in a fresh isolated profile.
   It reached the account sign-in gate and emitted zero hook events. Google’s
   public hook and MCP App contracts are separate, and they did not establish
