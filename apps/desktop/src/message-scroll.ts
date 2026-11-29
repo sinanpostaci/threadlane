@@ -12,6 +12,7 @@ import {
   projectDuration,
 } from './pages/activity-feed-model.ts';
 import {
+  BACKLOG_STATUS_ORDER,
   MAX_WORKSPACE_BACKLOG_PRESENCE_SAMPLE_AGE_MS,
   MAX_WORKSPACE_CHAT_WORK_DECISION_BADGES_PER_CHAT,
   MAX_WORKSPACE_CHAT_WORK_DECISION_BADGES_TOTAL,
@@ -21,10 +22,14 @@ import {
   formatWorkspaceChatIdentityKey,
   isValidCanonicalProjectScope,
   isValidWorkspaceChatIdentity,
+  normalizeWorkspaceBacklogStatusCounts,
+  reconcileWorkspaceBacklogStatusCounts,
+  retainWorkspaceBacklogItems,
   sanitizeWorkspaceSelectionToken,
   workspaceChatIdentitiesEqual,
 } from './workspace-contract.ts';
 import type {
+  WorkspaceBacklogStatusCounts,
   WorkspaceChatIdentity,
   WorkspaceChatSummary,
   WorkspaceChatWork,
@@ -93,8 +98,6 @@ export type ChatWorkTone =
   | 'success'
   | 'neutral';
 
-export const BACKLOG_STATUS_ORDER = ['doing', 'blocked', 'todo', 'done'] as const;
-
 export const BACKLOG_STATUS_LABELS: Readonly<Record<ChatWorkStatus, string>> = {
   todo: 'Todo',
   doing: 'Doing',
@@ -154,6 +157,7 @@ function chatWorkCandidates(value: unknown): ChatWorkCandidate[] {
 interface ChatWorkCandidateAggregate {
   identity: WorkspaceChatIdentity;
   availability: 'available' | 'unavailable';
+  status_counts?: WorkspaceBacklogStatusCounts;
   items: unknown[];
   events: unknown[];
   worker_presence: unknown[];
@@ -206,6 +210,10 @@ function mergeChatWorkCandidatesByIdentity(value: unknown): ChatWorkCandidate[] 
       merged.set(key, aggregate);
     }
     if (candidate.availability === 'available') {
+      const counts = normalizeWorkspaceBacklogStatusCounts(candidate.status_counts);
+      aggregate.status_counts = aggregate.availability === 'available'
+        ? reconcileWorkspaceBacklogStatusCounts(aggregate.status_counts, counts)
+        : counts;
       aggregate.availability = 'available';
     }
     const bounds = isRecord(candidate.bounds) ? candidate.bounds : {};
@@ -227,6 +235,7 @@ function mergeChatWorkCandidatesByIdentity(value: unknown): ChatWorkCandidate[] 
   return Array.from(merged.values()).map((aggregate) => ({
     identity: aggregate.identity,
     availability: aggregate.availability,
+    status_counts: aggregate.status_counts,
     items: aggregate.items,
     events: aggregate.events,
     worker_presence: aggregate.worker_presence,
@@ -1073,6 +1082,7 @@ export interface WorkspaceChatWorkSelection {
   chatKey: string | null;
   identity: WorkspaceChatIdentity | null;
   availability: 'available' | 'unavailable';
+  statusCounts?: WorkspaceBacklogStatusCounts;
   items: ChatWorkItem[];
   events: ChatWorkEvent[];
   presence: ChatWorkPresence[];
@@ -1451,12 +1461,15 @@ function buildChatWorkSelectionFromWork(
   const rawItems: readonly unknown[] = Array.isArray(work.items) ? work.items : [];
   const usableItems = rawItems.filter(isUsableChatWorkItem);
   const itemResult = reconcileChatWorkItems(usableItems);
-  const itemCap = capChatWorkHead(itemResult.items, MAX_CHAT_WORK_ITEMS);
+  const statusCounts = availability === 'available'
+    ? normalizeWorkspaceBacklogStatusCounts(work.status_counts, itemResult.items)
+    : undefined;
+  const items = retainWorkspaceBacklogItems(itemResult.items, MAX_CHAT_WORK_ITEMS);
   const itemById = new Map<string, ChatWorkItem>(
-    itemCap.items.map((item) => [item.item_id, item] as const),
+    items.map((item) => [item.item_id, item] as const),
   );
   const itemOrderIndex = new Map<string, number>(
-    itemCap.items.map((item, idx) => [item.item_id, idx] as const),
+    items.map((item, idx) => [item.item_id, idx] as const),
   );
 
   const rawExecutions: readonly unknown[] = Array.isArray(work.worker_executions)
@@ -1516,7 +1529,7 @@ function buildChatWorkSelectionFromWork(
     cleanNonNegativeInt(rawBounds.items_omitted) +
     (rawItems.length - usableItems.length) +
     itemResult.omitted +
-    itemCap.omitted;
+    (itemResult.items.length - items.length);
   const eventsOmitted =
     cleanNonNegativeInt(rawBounds.events_omitted) +
     (rawEvents.length - usableEvents.length) +
@@ -1536,9 +1549,9 @@ function buildChatWorkSelectionFromWork(
   if (availability === 'unavailable') {
     notices.push('Backlog data is currently unavailable for this chat.');
   }
-  if (itemsOmitted > 0) {
+  if (itemsOmitted > 0 && statusCounts === undefined) {
     notices.push(
-      `${itemsOmitted} older backlog ${itemsOmitted === 1 ? 'item is' : 'items are'} outside this bounded window.`,
+      'This view shows a limited backlog. Status totals are unavailable.',
     );
   }
   if (eventsOmitted > 0) {
@@ -1566,7 +1579,8 @@ function buildChatWorkSelectionFromWork(
     chatKey,
     identity,
     availability,
-    items: itemCap.items,
+    ...(statusCounts === undefined ? {} : { statusCounts }),
+    items,
     events: eventCap.items,
     presence: presenceCap.items,
     executions: executionResult.executions,
@@ -2765,6 +2779,7 @@ export interface ChatWorkBacklogItemView {
 export interface ChatWorkBacklogGroup {
   status: ChatWorkStatus;
   label: string;
+  total: number | null;
   items: ChatWorkBacklogItemView[];
 }
 
@@ -2808,11 +2823,17 @@ export function buildChatWorkBacklogGroups(
         : null;
     return buildChatWorkBacklogItemView(item, selection.chatKey, decisionBadge);
   });
-  return BACKLOG_STATUS_ORDER.map((status) => ({
-    status,
-    label: BACKLOG_STATUS_LABELS[status],
-    items: items.filter((item) => item.status === status),
-  }));
+  const completeWindow =
+    selection.availability === 'available' && selection.bounds.itemsOmitted === 0;
+  return BACKLOG_STATUS_ORDER.map((status) => {
+    const groupItems = items.filter((item) => item.status === status);
+    return {
+      status,
+      label: BACKLOG_STATUS_LABELS[status],
+      total: selection.statusCounts?.[status] ?? (completeWindow ? groupItems.length : null),
+      items: groupItems,
+    };
+  });
 }
 
 export function backlogStatusTone(status: ChatWorkStatus): ChatWorkTone {

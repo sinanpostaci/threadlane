@@ -2432,7 +2432,7 @@ test('chat_work backlog groups stay honest and bounded with truthful omitted cou
   assert.equal(selection.bounds.itemsOmitted, 12);
   assert.equal(selection.bounds.eventsOmitted, 14);
   assert.equal(selection.bounds.presenceOmitted, 12);
-  assert.ok(selection.notices.some((notice) => notice.includes('older backlog items')));
+  assert.ok(selection.notices.some((notice) => notice.includes('Status totals are unavailable')));
   assert.ok(selection.notices.some((notice) => notice.includes('older stream events')));
   assert.ok(selection.notices.some((notice) => notice.includes('worker presence records')));
 
@@ -5993,9 +5993,10 @@ test('item truncation prevents unproven Idle and terminal labels without hiding 
 
   const truncated = selection({ items: [...completedItems, olderWorker] });
   const fromBackend = selection({ items: completedItems, bounds: itemBounds });
+  assert.ok(truncated.items.some((item) => item.item_id === olderWorker.item_id));
+  assert.ok(fromBackend.items.every((item) => item.status === 'done'));
   for (const page of [truncated, fromBackend]) {
     assert.equal(page.items.length, MAX_CHAT_WORK_ITEMS);
-    assert.ok(page.items.every((item) => item.status === 'done'));
     assert.equal(page.bounds.itemsOmitted, 1);
     const current = observe(page, 'idle');
     assert.equal(current.isWorking, false);

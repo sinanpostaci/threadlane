@@ -5972,11 +5972,11 @@ test.describe('UX-02/03/04/05 desktop ergonomics and honesty invariants', () => 
     await expect(betaBtn.locator('.tl-chat-model-text')).toHaveCount(0);
   });
 
-  test('surfaces Doing, Blocked, and counts ahead of 100 collapsed-by-default Done items without deriving Needs you from Blocked', async ({
+  test('shows older Doing and Blocked work alongside exact totals beyond 200 Done rows', async ({
     page,
   }) => {
     const base = buildMinimalChatWorkspaceSnapshot();
-    const doneItems = Array.from({ length: 100 }, (_, index) =>
+    const doneItems = Array.from({ length: 200 }, (_, index) =>
       createBacklogItem({
         identity: CHAT_ALPHA_IDENTITY,
         itemId: `blg_done_${String(index + 1).padStart(3, '0')}`,
@@ -5998,6 +5998,7 @@ test.describe('UX-02/03/04/05 desktop ergonomics and honesty invariants', () => 
       revision: 2,
       kind: 'worker',
       status: 'doing',
+      createdAtMs: FIXTURE_BASE_NOW_MS - 200_000,
     });
     const blockedItem = createBacklogItem({
       identity: CHAT_ALPHA_IDENTITY,
@@ -6007,40 +6008,34 @@ test.describe('UX-02/03/04/05 desktop ergonomics and honesty invariants', () => 
       kind: 'worker',
       status: 'blocked',
       blockedReason: 'Awaiting external schema fixture repair.',
-    });
-    const todoItem = createBacklogItem({
-      identity: CHAT_ALPHA_IDENTITY,
-      itemId: 'blg_ux03_todo',
-      title: 'Queued next slice',
-      revision: 1,
-      kind: 'coworker',
-      status: 'todo',
+      createdAtMs: FIXTURE_BASE_NOW_MS - 190_000,
     });
 
-    const hundredDoneSnapshot = updateChatWorkFixture(base, CHAT_ALPHA_IDENTITY, {
-      items: [...doneItems, todoItem, blockedItem, doingItem],
+    const boundedSnapshot = updateChatWorkFixture(base, CHAT_ALPHA_IDENTITY, {
+      items: [doingItem, blockedItem, ...doneItems.slice(2)],
+      status_counts: { todo: 0, doing: 1, blocked: 1, done: 200 },
       worker_presence: [],
+      bounds: { items_omitted: 2, events_omitted: 0, presence_omitted: 0 },
     });
 
     await installMinimal(page, { width: 1040, height: 760 }, {
-      workspaceSnapshot: hundredDoneSnapshot,
+      workspaceSnapshot: boundedSnapshot,
     });
     await expectNoNeedsYou(page);
 
     const trigger = backlogButton(page);
+    await expect(trigger.locator('.tl-cw-count')).toHaveText('202');
     const dialog = await openBacklog(page);
 
-    // Overview counts and section order put Doing and Blocked ahead of 100 Done items.
-    await expect(dialog.locator('[data-backlog-count-status="doing"]')).toContainText('1');
-    await expect(dialog.locator('[data-backlog-count-status="blocked"]')).toContainText('1');
-    await expect(dialog.locator('[data-backlog-count-status="todo"]')).toContainText('1');
-    await expect(dialog.locator('[data-backlog-count-status="done"]')).toContainText('100');
+    await expect(dialog.locator('[data-backlog-count-status="doing"]')).toHaveText('Doing1');
+    await expect(dialog.locator('[data-backlog-count-status="blocked"]')).toHaveText('Blocked1');
+    await expect(dialog.locator('[data-backlog-count-status="todo"]')).toHaveText('Todo0');
+    await expect(dialog.locator('[data-backlog-count-status="done"]')).toHaveText('Done200');
     const sectionOrder = await dialog
       .locator('[data-backlog-section]')
       .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-backlog-section')));
     expect(sectionOrder).toEqual(['doing', 'blocked', 'todo', 'done']);
 
-    // Done is collapsed by default; Blocked is immediately visible without scrolling past 100 Done items.
     const doneToggle = dialog.locator('[data-backlog-toggle="done"]').first();
     await expect(doneToggle).toHaveAttribute('aria-expanded', 'false');
     await expect(dialog.locator('[data-backlog-section="done"]')).toHaveAttribute(
@@ -6048,6 +6043,7 @@ test.describe('UX-02/03/04/05 desktop ergonomics and honesty invariants', () => 
       'true',
     );
     await expect(dialog.locator('[data-status="done"]')).toHaveCount(0);
+    await expect(resolveBacklogItemRow(dialog, 'Active worker slice')).toBeVisible();
 
     const blockedRow = resolveBacklogItemRow(dialog, 'Critical blocked review item');
     await expect(blockedRow).toBeVisible();
@@ -6063,20 +6059,20 @@ test.describe('UX-02/03/04/05 desktop ergonomics and honesty invariants', () => 
     );
     await expectNoNeedsYou(page);
 
-    // Keyboard Enter toggles Done open and reveals all 100 Done items with preserved identity.
     await doneToggle.focus();
     await page.keyboard.press('Enter');
     await expect(doneToggle).toHaveAttribute('aria-expanded', 'true');
-    await expect(dialog.locator('[data-status="done"]')).toHaveCount(100);
+    await expect(dialog.getByText('Showing 198 of 200 Done items.')).toBeVisible();
+    await expect(dialog.locator('[data-status="done"]')).toHaveCount(198);
     await expect(
-      dialog.locator('[data-backlog-item-id="blg_done_001"]'),
-    ).toContainText('Completed history slice #1');
+      dialog.locator('[data-backlog-item-id="blg_done_003"]'),
+    ).toContainText('Completed history slice #3');
 
     // Keyboard Enter collapses Done again.
     await page.keyboard.press('Enter');
     await expect(doneToggle).toHaveAttribute('aria-expanded', 'false');
     await expect(dialog.locator('[data-status="done"]')).toHaveCount(0);
-    await expectNoHorizontalOverflow(page, 'wide 100-done backlog drawer');
+    await expectNoHorizontalOverflow(page, 'wide bounded Done backlog');
 
     await closeBacklogWithEscape(page);
     await expect(trigger).toBeFocused();
@@ -6084,15 +6080,83 @@ test.describe('UX-02/03/04/05 desktop ergonomics and honesty invariants', () => 
     // Narrow 390px layout resets Done collapsed, keeps Blocked visible, and avoids overflow.
     await page.setViewportSize({ width: 390, height: 740 });
     const narrowDialog = await openBacklog(page);
+    await expect(narrowDialog.locator('[data-backlog-count-status="doing"]')).toHaveText('Doing1');
+    await expect(narrowDialog.locator('[data-backlog-count-status="blocked"]')).toHaveText('Blocked1');
+    await expect(narrowDialog.locator('[data-backlog-count-status="done"]')).toHaveText('Done200');
     await expect(
       narrowDialog.locator('[data-backlog-toggle="done"]').first(),
     ).toHaveAttribute('aria-expanded', 'false');
     await expect(
       resolveBacklogItemRow(narrowDialog, 'Critical blocked review item'),
     ).toBeVisible();
-    await expectNoHorizontalOverflow(page, 'narrow 100-done backlog drawer');
+    await expectNoHorizontalOverflow(page, 'narrow bounded Done backlog');
     await closeBacklogWithEscape(page);
     await expect(backlogButton(page)).toBeFocused();
+  });
+
+  test('shows exact open backlog totals and labels rows beyond the open window', async ({ page }) => {
+    const base = buildMinimalChatWorkspaceSnapshot();
+    const doingItems = Array.from({ length: 199 }, (_, index) =>
+      createBacklogItem({
+        identity: CHAT_ALPHA_IDENTITY,
+        itemId: `blg_active_${index}`,
+        title: `Active slice #${index}`,
+        status: 'doing',
+        revision: 2,
+      }),
+    );
+    const blocked = createBacklogItem({
+      identity: CHAT_ALPHA_IDENTITY,
+      itemId: 'blg_blocked_open_window',
+      title: 'Older Blocked work',
+      status: 'blocked',
+      revision: 2,
+      createdAtMs: FIXTURE_BASE_NOW_MS - 100_000,
+    });
+    const snapshot = updateChatWorkFixture(base, CHAT_ALPHA_IDENTITY, {
+      items: [blocked, ...doingItems],
+      status_counts: { todo: 0, doing: 201, blocked: 1, done: 4 },
+      worker_presence: [],
+      bounds: { items_omitted: 6, events_omitted: 0, presence_omitted: 0 },
+    });
+
+    await installMinimal(page, { width: 390, height: 740 }, { workspaceSnapshot: snapshot });
+    await expect(backlogButton(page).locator('.tl-cw-count')).toHaveText('206');
+    const dialog = await openBacklog(page);
+    await expect(dialog.locator('[data-backlog-count-status="doing"]')).toHaveText('Doing201');
+    await expect(dialog.locator('[data-backlog-count-status="blocked"]')).toHaveText('Blocked1');
+    await expect(dialog.getByText('Showing 199 of 201 Doing items.')).toBeVisible();
+    const blockedRow = resolveBacklogItemRow(dialog, 'Older Blocked work');
+    await blockedRow.scrollIntoViewIfNeeded();
+    await expect(blockedRow).toBeInViewport();
+    await dialog.locator('[data-backlog-toggle="done"]').click();
+    await expect(dialog.getByText('Showing 0 of 4 Done items.')).toBeVisible();
+    await expectNoHorizontalOverflow(page, 'narrow bounded open backlog');
+  });
+
+  test('labels missing status totals from a truncated legacy backlog as unknown', async ({ page }) => {
+    const base = buildMinimalChatWorkspaceSnapshot();
+    const snapshot = updateChatWorkFixture(base, CHAT_ALPHA_IDENTITY, {
+      items: [
+        createBacklogItem({
+          identity: CHAT_ALPHA_IDENTITY,
+          itemId: 'blg_legacy_done',
+          title: 'Visible Done work',
+          status: 'done',
+        }),
+      ],
+      worker_presence: [],
+      bounds: { items_omitted: 2, events_omitted: 0, presence_omitted: 0 },
+    });
+    await installMinimal(page, { width: 1040, height: 760 }, { workspaceSnapshot: snapshot });
+    await expect(backlogButton(page).locator('.tl-cw-count')).toHaveText('≥1');
+    const dialog = await openBacklog(page);
+    await expect(dialog.locator('[data-backlog-count-status="doing"]')).toHaveText('Doing—');
+    await expect(dialog.locator('[data-backlog-count-status="blocked"]')).toHaveText('Blocked—');
+    await expect(dialog.locator('[data-backlog-count-status="done"]')).toHaveText('Done≥1');
+    await expect(dialog.getByText('No doing items.')).toHaveCount(0);
+    await expect(dialog.getByText('No blocked items.')).toHaveCount(0);
+    await expect(dialog.getByText('This view shows a limited backlog. Status totals are unavailable.')).toBeVisible();
   });
 
   test('distinguishes healthy empty workspace from unavailable connection without auto-applying setup', async ({

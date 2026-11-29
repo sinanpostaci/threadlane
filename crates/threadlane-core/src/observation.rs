@@ -2225,12 +2225,127 @@ pub struct ReadonlyBacklogBindingCounts {
     pub binding_id: String,
     /// Total durable backlog items for the binding before the read-only bound.
     pub item_count: usize,
+    /// Durable totals by status for the same binding and read transaction.
+    pub status_counts: Option<WorkspaceBacklogStatusCounts>,
     /// Total durable history rows for the binding before the read-only bound.
     pub history_count: usize,
     /// Total current nonterminal Worker execution references before the read-only bound.
     pub current_worker_execution_count: usize,
     /// Total durable Worker executions with an attached dispatch receipt for the binding.
     pub worker_execution_count: usize,
+}
+
+const OPEN_BACKLOG_STATUSES: [crate::backlog::BacklogStatus; 3] = [
+    crate::backlog::BacklogStatus::Doing,
+    crate::backlog::BacklogStatus::Blocked,
+    crate::backlog::BacklogStatus::Todo,
+];
+
+/// Durable backlog item totals before any observation window limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceBacklogStatusCounts {
+    /// Total Todo items.
+    pub todo: usize,
+    /// Total Doing items.
+    pub doing: usize,
+    /// Total Blocked items.
+    pub blocked: usize,
+    /// Total Done items.
+    pub done: usize,
+}
+
+impl WorkspaceBacklogStatusCounts {
+    fn get(self, status: crate::backlog::BacklogStatus) -> usize {
+        match status {
+            crate::backlog::BacklogStatus::Todo => self.todo,
+            crate::backlog::BacklogStatus::Doing => self.doing,
+            crate::backlog::BacklogStatus::Blocked => self.blocked,
+            crate::backlog::BacklogStatus::Done => self.done,
+        }
+    }
+
+    fn sum(self) -> Option<usize> {
+        self.todo
+            .checked_add(self.doing)?
+            .checked_add(self.blocked)?
+            .checked_add(self.done)
+    }
+
+    fn covers(self, items: &[crate::backlog::BacklogItem]) -> bool {
+        let mut remaining = self;
+        for item in items {
+            let count = remaining.count_mut(item.status);
+            let Some(next) = count.checked_sub(1) else {
+                return false;
+            };
+            *count = next;
+        }
+        true
+    }
+
+    fn count_mut(&mut self, status: crate::backlog::BacklogStatus) -> &mut usize {
+        match status {
+            crate::backlog::BacklogStatus::Todo => &mut self.todo,
+            crate::backlog::BacklogStatus::Doing => &mut self.doing,
+            crate::backlog::BacklogStatus::Blocked => &mut self.blocked,
+            crate::backlog::BacklogStatus::Done => &mut self.done,
+        }
+    }
+}
+
+fn backlog_item_window(
+    counts: WorkspaceBacklogStatusCounts,
+    limit: usize,
+) -> impl Iterator<Item = (crate::backlog::BacklogStatus, usize)> {
+    let mut remaining = limit;
+    // Reserve one recent row per nonempty open status when the window has space.
+    let mut reserved = OPEN_BACKLOG_STATUSES
+        .iter()
+        .filter(|status| counts.get(**status) > 0)
+        .count()
+        .min(limit);
+    OPEN_BACKLOG_STATUSES
+        .into_iter()
+        .chain([crate::backlog::BacklogStatus::Done])
+        .filter_map(move |status| {
+            let count = counts.get(status);
+            if count == 0 || remaining == 0 {
+                return None;
+            }
+            reserved = reserved.saturating_sub(1);
+            let take = count.min(remaining - reserved);
+            remaining -= take;
+            Some((status, take))
+        })
+}
+
+fn sort_backlog_items(items: &mut [crate::backlog::BacklogItem]) {
+    items.sort_by(|left, right| {
+        left.created_at_ms
+            .cmp(&right.created_at_ms)
+            .then_with(|| left.item_id.cmp(&right.item_id))
+    });
+}
+
+fn retain_latest_backlog_items(items: &mut Vec<crate::backlog::BacklogItem>, limit: usize) {
+    let mut counts = WorkspaceBacklogStatusCounts::default();
+    for item in &*items {
+        *counts.count_mut(item.status) += 1;
+    }
+    let mut remaining = WorkspaceBacklogStatusCounts::default();
+    for (status, take) in backlog_item_window(counts, limit) {
+        *remaining.count_mut(status) = take;
+    }
+    items.reverse();
+    items.retain(|item| {
+        let count = remaining.count_mut(item.status);
+        let Some(next) = count.checked_sub(1) else {
+            return false;
+        };
+        *count = next;
+        true
+    });
+    items.reverse();
 }
 
 /// Complete read-only structural snapshot of `state.db`.
@@ -3042,15 +3157,34 @@ fn read_readonly_backlog_tables(
         .iter()
         .map(|binding| binding.binding_id.clone())
         .collect();
-    let item_limit = i64::try_from(MAX_WORKSPACE_CHAT_WORK_ITEMS_PER_CHAT).unwrap_or(i64::MAX);
     let history_limit = i64::try_from(MAX_WORKSPACE_CHAT_WORK_EVENTS_PER_CHAT).unwrap_or(i64::MAX);
 
     for binding_id in binding_ids {
-        let item_count_raw: i64 = tx
+        let (item_count, status_counts, current_worker_execution_count): (usize, _, usize) = tx
             .query_row(
-                "SELECT COUNT(*) FROM backlog_items WHERE binding_id = ?1",
+                "SELECT COUNT(*),
+                        COUNT(*) FILTER (WHERE status = 'todo'),
+                        COUNT(*) FILTER (WHERE status = 'doing'),
+                        COUNT(*) FILTER (WHERE status = 'blocked'),
+                        COUNT(*) FILTER (WHERE status = 'done'),
+                        COUNT(*) FILTER (
+                            WHERE kind = 'worker' AND status IN ('doing', 'blocked')
+                              AND current_execution_ref IS NOT NULL
+                        )
+                 FROM backlog_items WHERE binding_id = ?1",
                 [&binding_id],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        WorkspaceBacklogStatusCounts {
+                            todo: row.get(1)?,
+                            doing: row.get(2)?,
+                            blocked: row.get(3)?,
+                            done: row.get(4)?,
+                        },
+                        row.get(5)?,
+                    ))
+                },
             )
             .map_err(|err| sqlite_readonly_error("count backlog items failed", err))?;
         let history_count_raw: i64 = tx
@@ -3060,19 +3194,6 @@ fn read_readonly_backlog_tables(
                 |row| row.get(0),
             )
             .map_err(|err| sqlite_readonly_error("count backlog history failed", err))?;
-        let current_worker_execution_count_raw: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM backlog_items
-                 WHERE binding_id = ?1
-                   AND kind = 'worker'
-                   AND status IN ('doing', 'blocked')
-                   AND current_execution_ref IS NOT NULL",
-                [&binding_id],
-                |row| row.get(0),
-            )
-            .map_err(|err| {
-                sqlite_readonly_error("count current Worker backlog executions failed", err)
-            })?;
         let worker_execution_count_raw: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM backlog_worker_executions
@@ -3086,13 +3207,10 @@ fn read_readonly_backlog_tables(
         snap.backlog_binding_counts
             .push(ReadonlyBacklogBindingCounts {
                 binding_id: binding_id.clone(),
-                item_count: convert_usize_column("backlog_items", "count", item_count_raw)?,
+                item_count,
+                status_counts: (status_counts.sum() == Some(item_count)).then_some(status_counts),
                 history_count: convert_usize_column("backlog_history", "count", history_count_raw)?,
-                current_worker_execution_count: convert_usize_column(
-                    "backlog_items",
-                    "current_worker_execution_count",
-                    current_worker_execution_count_raw,
-                )?,
+                current_worker_execution_count,
                 worker_execution_count: convert_usize_column(
                     "backlog_worker_executions",
                     "worker_execution_count",
@@ -3100,39 +3218,33 @@ fn read_readonly_backlog_tables(
                 )?,
             });
 
-        let item_ids: Vec<String> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT item_id FROM backlog_items
-                     WHERE binding_id = ?1
-                     ORDER BY rowid DESC
-                     LIMIT ?2",
+        let mut binding_items = Vec::new();
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT item_id FROM backlog_items
+                 WHERE binding_id = ?1 AND status = ?2
+                 ORDER BY rowid DESC
+                 LIMIT ?3",
+            )
+            .map_err(|err| sqlite_readonly_error("prepare backlog items failed", err))?;
+        for (status, limit) in
+            backlog_item_window(status_counts, MAX_WORKSPACE_CHAT_WORK_ITEMS_PER_CHAT)
+        {
+            let item_ids = stmt
+                .query_map(
+                    rusqlite::params![&binding_id, status.as_str(), limit],
+                    |row| row.get::<_, String>(0),
                 )
-                .map_err(|err| sqlite_readonly_error("prepare backlog items failed", err))?;
-            let mut rows = stmt
-                .query(rusqlite::params![&binding_id, item_limit])
                 .map_err(|err| sqlite_readonly_error("query backlog items failed", err))?;
-            let mut item_ids = Vec::new();
-            while let Some(row) = rows
-                .next()
-                .map_err(|err| sqlite_readonly_error("step backlog items failed", err))?
-            {
-                item_ids
-                    .push(row.get::<_, String>(0).map_err(|err| {
-                        sqlite_readonly_error("read backlog item_id failed", err)
-                    })?);
+            for item_id in item_ids {
+                let item_id = item_id
+                    .map_err(|err| sqlite_readonly_error("read backlog item_id failed", err))?;
+                let item = crate::backlog::load_backlog_item_conn(tx, &binding_id, &item_id)
+                    .map_err(|err| sqlite_readonly_core_error("load backlog item failed", err))?;
+                binding_items.push(item);
             }
-            item_ids.reverse();
-            item_ids
-        };
-
-        let mut binding_items: Vec<crate::backlog::BacklogItem> =
-            Vec::with_capacity(item_ids.len());
-        for item_id in item_ids {
-            let item = crate::backlog::load_backlog_item_conn(tx, &binding_id, &item_id)
-                .map_err(|err| sqlite_readonly_core_error("load backlog item failed", err))?;
-            binding_items.push(item);
         }
+        sort_backlog_items(&mut binding_items);
 
         let history_rows: Vec<(i64, i64, String, String, i64)> = {
             let mut stmt = tx
@@ -7878,6 +7990,9 @@ pub struct WorkspaceChatWork {
     pub identity: WorkspaceChatIdentity,
     /// Whether the durable backlog projection was actually readable.
     pub availability: WorkspaceChatWorkAvailability,
+    /// Exact binding-scoped backlog totals, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_counts: Option<WorkspaceBacklogStatusCounts>,
     /// Bounded backlog item snapshots in stable creation order.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub items: Vec<crate::backlog::BacklogItem>,
@@ -7968,14 +8083,15 @@ impl WorkspaceChatWork {
             }
         }
         let mut items: Vec<crate::backlog::BacklogItem> = items_by_id.into_values().collect();
-        items.sort_by(|left, right| {
-            left.created_at_ms
-                .cmp(&right.created_at_ms)
-                .then_with(|| left.item_id.cmp(&right.item_id))
+        let status_counts = self.status_counts.filter(|counts| {
+            self.availability == WorkspaceChatWorkAvailability::Available
+                && counts.sum().is_some()
+                && counts.covers(&items)
         });
+        sort_backlog_items(&mut items);
         if items.len() > MAX_WORKSPACE_CHAT_WORK_ITEMS_PER_CHAT {
             let overflow = items.len() - MAX_WORKSPACE_CHAT_WORK_ITEMS_PER_CHAT;
-            items = items.split_off(overflow);
+            retain_latest_backlog_items(&mut items, MAX_WORKSPACE_CHAT_WORK_ITEMS_PER_CHAT);
             bounds.items_omitted = bounds.items_omitted.saturating_add(overflow);
         }
 
@@ -8198,6 +8314,7 @@ impl WorkspaceChatWork {
         Self {
             identity,
             availability: self.availability,
+            status_counts,
             items,
             events,
             worker_presence,
@@ -8260,6 +8377,11 @@ impl WorkspaceChatWork {
 
     fn merge_from(&mut self, other: &Self) {
         if other.availability == WorkspaceChatWorkAvailability::Available {
+            if self.availability == WorkspaceChatWorkAvailability::Unavailable {
+                self.status_counts = other.status_counts;
+            } else if self.status_counts != other.status_counts {
+                self.status_counts = None;
+            }
             self.availability = WorkspaceChatWorkAvailability::Available;
         }
         self.items.extend(other.items.iter().cloned());
@@ -8993,7 +9115,8 @@ impl WorkspaceSnapshot {
                 let overflow = total_items - MAX_WORKSPACE_CHAT_WORK_ITEMS_TOTAL;
                 let remove = overflow.min(work.items.len());
                 if remove > 0 {
-                    work.items = work.items.split_off(remove);
+                    let keep = work.items.len() - remove;
+                    retain_latest_backlog_items(&mut work.items, keep);
                     work.bounds.items_omitted = work.bounds.items_omitted.saturating_add(remove);
                     total_items -= remove;
                     let remaining_item_ids: BTreeSet<String> =
@@ -9236,6 +9359,9 @@ pub fn project_workspace_chat_work(
             .iter()
             .find(|counts| counts.binding_id == identity.binding_id)
         {
+            if matching_states.len() == 1 && state.backlog_available {
+                work.status_counts = counts.status_counts;
+            }
             work.bounds.items_omitted = work
                 .bounds
                 .items_omitted
@@ -9619,6 +9745,147 @@ mod tests {
             delivery: Vec::new(),
             summary: Some("Safe structural summary".to_string()),
         }
+    }
+
+    #[test]
+    fn read_core_state_readonly_keeps_open_backlog_rows_and_exact_scoped_totals() {
+        use crate::backlog::{BacklogItemKind, BacklogStatus, NewBacklogItem};
+
+        let dir = ScopedPrivateDir::new("core-backlog-status-counts");
+        let db_path = dir.path.join("state.db");
+        let thread = "0196ed00-0000-7000-8000-0000000000a1";
+        let foreign_thread = "0196ed00-0000-7000-8000-0000000000a2";
+        let mut core = crate::Core::open(&db_path).expect("open Core");
+        let binding = core.create_binding(thread, "Backlog window").unwrap();
+        let foreign = core.create_binding(foreign_thread, "Other chat").unwrap();
+        let identity =
+            WorkspaceChatIdentity::new("default", &binding.binding_id, thread, "/project")
+                .expect("scoped identity");
+        let create_item = |core: &mut crate::Core, binding_id: &str, key: &str, now| {
+            core.create_backlog_item(
+                binding_id,
+                key,
+                NewBacklogItem {
+                    title: key.to_string(),
+                    acceptance_condition: "Verify the backlog window".to_string(),
+                    delivery_description: "One scoped backlog item".to_string(),
+                    kind: BacklogItemKind::Coworker,
+                },
+                now,
+            )
+            .expect("create Coworker item")
+        };
+        let doing = create_item(&mut core, &binding.binding_id, "early-doing", 1_000);
+        core.start_backlog_item(&binding.binding_id, "start-early", &doing.item_id, 1, 1_001)
+            .expect("start older Doing item");
+        let blocked = create_item(&mut core, &binding.binding_id, "early-blocked", 1_002);
+        core.block_backlog_item(
+            &binding.binding_id,
+            "block-early",
+            &blocked.item_id,
+            1,
+            "Waiting for a fixture",
+            1_003,
+        )
+        .expect("block older item");
+        create_item(&mut core, &foreign.binding_id, "foreign-todo", 1_004);
+        let cap = MAX_WORKSPACE_CHAT_WORK_ITEMS_PER_CHAT;
+        for index in 0..cap {
+            let now = 2_000 + i64::try_from(index).unwrap() * 3;
+            let item = create_item(
+                &mut core,
+                &binding.binding_id,
+                &format!("history-{index}"),
+                now,
+            );
+            core.start_backlog_item(
+                &binding.binding_id,
+                &format!("start-history-{index}"),
+                &item.item_id,
+                1,
+                now + 1,
+            )
+            .unwrap();
+            core.complete_backlog_item(
+                &binding.binding_id,
+                &format!("complete-history-{index}"),
+                &item.item_id,
+                2,
+                "Verified",
+                "Checked the fixture",
+                now + 2,
+            )
+            .unwrap();
+        }
+        drop(core);
+        // Observing an existing store does not require running the new index migration.
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("DROP INDEX idx_backlog_items_binding_status")
+            .unwrap();
+        let snapshot = read_core_state_readonly(&db_path).expect("read legacy indexes");
+        let work = project_workspace_chat_work(&identity, &[snapshot]);
+        assert_eq!(work.items.len(), cap);
+        assert_eq!(work.bounds.items_omitted, 2);
+        assert_eq!(work.items[0].item_id, doing.item_id);
+        assert_eq!(work.items[1].item_id, blocked.item_id);
+        assert_eq!(work.items[2].title, "history-2");
+        assert!(work
+            .items
+            .iter()
+            .all(|item| item.binding_id == binding.binding_id));
+        assert_eq!(
+            serde_json::to_value(&work).unwrap()["status_counts"],
+            serde_json::json!({"todo": 0, "doing": 1, "blocked": 1, "done": cap}),
+        );
+
+        let mut core = crate::Core::open(&db_path).expect("reopen Core");
+        let todo = create_item(&mut core, &binding.binding_id, "older-todo", 3_000);
+        for index in 0..cap {
+            let now = 4_000 + i64::try_from(index).unwrap() * 2;
+            let item = create_item(
+                &mut core,
+                &binding.binding_id,
+                &format!("active-{index}"),
+                now,
+            );
+            core.start_backlog_item(
+                &binding.binding_id,
+                &format!("start-active-{index}"),
+                &item.item_id,
+                1,
+                now + 1,
+            )
+            .unwrap();
+        }
+        let snapshot = read_core_state_readonly(&db_path).expect("read with status index");
+        let work = project_workspace_chat_work(&identity, std::slice::from_ref(&snapshot));
+        assert_eq!(work.items.len(), cap);
+        assert_eq!(work.bounds.items_omitted, cap + 3);
+        assert_eq!(work.items[0].item_id, blocked.item_id);
+        assert_eq!(work.items[1].item_id, todo.item_id);
+        assert!(work.items[2..]
+            .iter()
+            .all(|item| item.status == BacklogStatus::Doing));
+        assert_eq!(
+            work.status_counts,
+            Some(WorkspaceBacklogStatusCounts {
+                doing: cap + 1,
+                blocked: 1,
+                todo: 1,
+                done: cap
+            }),
+        );
+        let wrong_thread =
+            WorkspaceChatIdentity::new("default", &binding.binding_id, foreign_thread, "/project")
+                .unwrap();
+        let unscoped = project_workspace_chat_work(&wrong_thread, &[snapshot]);
+        assert_eq!(
+            unscoped.availability,
+            WorkspaceChatWorkAvailability::Unavailable
+        );
+        assert_eq!(unscoped.status_counts, None);
+        assert!(unscoped.items.is_empty());
     }
 
     #[test]
@@ -10575,6 +10842,7 @@ mod tests {
             backlog_binding_counts: vec![ReadonlyBacklogBindingCounts {
                 binding_id: identity.binding_id.clone(),
                 item_count: 1,
+                status_counts: None,
                 history_count: 0,
                 current_worker_execution_count: 1,
                 worker_execution_count: 2,
@@ -10691,6 +10959,7 @@ mod tests {
             backlog_binding_counts: vec![ReadonlyBacklogBindingCounts {
                 binding_id: identity.binding_id.clone(),
                 item_count: 2,
+                status_counts: None,
                 history_count: 1,
                 current_worker_execution_count: 1,
                 worker_execution_count: 1,

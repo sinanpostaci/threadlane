@@ -1498,6 +1498,8 @@ impl Core {
             );
             CREATE INDEX IF NOT EXISTS idx_backlog_items_binding_order
                 ON backlog_items(binding_id);
+            CREATE INDEX IF NOT EXISTS idx_backlog_items_binding_status
+                ON backlog_items(binding_id, status);
 
             CREATE TABLE IF NOT EXISTS backlog_history (
                 history_id TEXT PRIMARY KEY,

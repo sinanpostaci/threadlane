@@ -60,6 +60,7 @@ import type {
   WorkspaceBacklogPresenceAvailability,
   WorkspaceBacklogPresenceFreshness,
   WorkspaceBacklogStatus,
+  WorkspaceBacklogStatusCounts,
   WorkspaceBacklogWorkerPresence,
   WorkspaceCapabilityState,
   WorkspaceChatIdentity,
@@ -165,6 +166,7 @@ export type {
   WorkspaceBacklogPresenceAvailability,
   WorkspaceBacklogPresenceFreshness,
   WorkspaceBacklogStatus,
+  WorkspaceBacklogStatusCounts,
   WorkspaceBacklogWorkerPresence,
   WorkspaceCapabilityState,
   WorkspaceChatIdentity,
@@ -3667,6 +3669,73 @@ export function normalizeDecisionBadgeList(
   return { items: capped.items, omitted: omitted + capped.omitted };
 }
 
+export const BACKLOG_STATUS_ORDER = ['doing', 'blocked', 'todo', 'done'] as const;
+
+function backlogStatusCounts(items: readonly BacklogItem[]): WorkspaceBacklogStatusCounts {
+  const counts = { todo: 0, doing: 0, blocked: 0, done: 0 };
+  for (const item of items) {
+    counts[item.status] += 1;
+  }
+  return counts;
+}
+
+export function normalizeWorkspaceBacklogStatusCounts(
+  raw: unknown,
+  items: readonly BacklogItem[] = [],
+): WorkspaceBacklogStatusCounts | undefined {
+  if (!isRecord(raw)) {
+    return undefined;
+  }
+  const counts = backlogStatusCounts(items);
+  let total = 0;
+  for (const status of BACKLOG_STATUS_ORDER) {
+    const count = raw[status];
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < counts[status]) {
+      return undefined;
+    }
+    counts[status] = count;
+    total += count;
+  }
+  return Number.isSafeInteger(total) ? counts : undefined;
+}
+
+export function reconcileWorkspaceBacklogStatusCounts(
+  left: WorkspaceBacklogStatusCounts | undefined,
+  right: WorkspaceBacklogStatusCounts | undefined,
+): WorkspaceBacklogStatusCounts | undefined {
+  return left && right && BACKLOG_STATUS_ORDER.every((status) => left[status] === right[status])
+    ? left
+    : undefined;
+}
+
+/** Keeps open work represented first, returning retained rows in their original order. */
+export function retainWorkspaceBacklogItems(items: BacklogItem[], limit: number): BacklogItem[] {
+  if (items.length <= limit) {
+    return items;
+  }
+  const counts = backlogStatusCounts(items);
+  const open = BACKLOG_STATUS_ORDER.filter((status) => status !== 'done' && counts[status] > 0);
+  let reserved = Math.min(open.length, limit);
+  let remaining = limit;
+  for (const status of BACKLOG_STATUS_ORDER) {
+    if (counts[status] === 0) {
+      continue;
+    }
+    reserved = Math.max(0, reserved - 1);
+    counts[status] = Math.min(counts[status], remaining - reserved);
+    remaining -= counts[status];
+  }
+  const retained: BacklogItem[] = [];
+  for (let index = items.length - 1; index >= 0 && retained.length < limit; index -= 1) {
+    const item = items[index]!;
+    if (counts[item.status] > 0) {
+      counts[item.status] -= 1;
+      retained.push(item);
+    }
+  }
+  return retained.reverse();
+}
+
 function normalizeWorkspaceChatWorkEntry(raw: unknown): WorkspaceChatWork | null {
   if (!isRecord(raw)) {
     return null;
@@ -3712,9 +3781,12 @@ function normalizeWorkspaceChatWorkEntry(raw: unknown): WorkspaceChatWork | null
       left.created_at_ms - right.created_at_ms ||
       compareStringsUtf8(left.item_id, right.item_id),
   );
+  const statusCounts = availability === 'available'
+    ? normalizeWorkspaceBacklogStatusCounts(raw.status_counts, items)
+    : undefined;
   if (items.length > MAX_WORKSPACE_CHAT_WORK_ITEMS_PER_CHAT) {
     const overflow = items.length - MAX_WORKSPACE_CHAT_WORK_ITEMS_PER_CHAT;
-    items = items.slice(overflow);
+    items = retainWorkspaceBacklogItems(items, MAX_WORKSPACE_CHAT_WORK_ITEMS_PER_CHAT);
     itemsOmitted += overflow;
   }
   const itemById = new Map(items.map((item) => [item.item_id, item] as const));
@@ -3820,6 +3892,7 @@ function normalizeWorkspaceChatWorkEntry(raw: unknown): WorkspaceChatWork | null
   return {
     identity,
     availability,
+    ...(statusCounts === undefined ? {} : { status_counts: statusCounts }),
     items,
     events,
     worker_presence: workerPresence,
@@ -4052,6 +4125,7 @@ function compareBacklogPresence(
 interface RawChatWorkAggregate {
   identity: WorkspaceChatIdentity;
   availability: 'available' | 'unavailable';
+  status_counts?: WorkspaceBacklogStatusCounts;
   items: unknown[];
   events: unknown[];
   worker_presence: unknown[];
@@ -4113,6 +4187,10 @@ function normalizeWorkspaceChatWorkList(raw: unknown): WorkspaceChatWork[] {
         merged.set(key, aggregate);
       }
       if (entry.availability === 'available') {
+        const counts = normalizeWorkspaceBacklogStatusCounts(entry.status_counts);
+        aggregate.status_counts = aggregate.availability === 'available'
+          ? reconcileWorkspaceBacklogStatusCounts(aggregate.status_counts, counts)
+          : counts;
         aggregate.availability = 'available';
       }
       const rawBounds = isRecord(entry.bounds) ? entry.bounds : {};
@@ -4145,6 +4223,7 @@ function normalizeWorkspaceChatWorkList(raw: unknown): WorkspaceChatWork[] {
     const normalized = normalizeWorkspaceChatWorkEntry({
       identity: entry.identity,
       availability: entry.availability,
+      status_counts: entry.status_counts,
       items: entry.items,
       events: entry.events,
       worker_presence: entry.worker_presence,
@@ -4177,7 +4256,7 @@ function normalizeWorkspaceChatWorkList(raw: unknown): WorkspaceChatWork[] {
       const overflow = totalItems - MAX_WORKSPACE_CHAT_WORK_ITEMS_TOTAL;
       const remove = Math.min(overflow, work.items.length);
       if (remove > 0) {
-        work.items = work.items.slice(remove);
+        work.items = retainWorkspaceBacklogItems(work.items, work.items.length - remove);
         work.bounds.items_omitted += remove;
         totalItems -= remove;
         const remainingItemIds = new Set(work.items.map((item) => item.item_id));

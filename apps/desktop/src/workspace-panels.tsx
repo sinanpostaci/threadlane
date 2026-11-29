@@ -3396,6 +3396,20 @@ function ChatWorkStatusDot({ tone }: { tone: ChatWorkLiveness['statusTone'] }) {
   return <span className="tl-cw-dot" data-tone={tone} aria-hidden="true" />;
 }
 
+function backlogCountText(total: number | null, visible: number): string {
+  if (total !== null) {
+    return String(total);
+  }
+  return visible > 0 ? `≥${visible}` : '—';
+}
+
+function backlogCountLabel(total: number | null, visible: number, label: string): string {
+  if (total !== null) {
+    return `${total} ${label}`;
+  }
+  return visible > 0 ? `At least ${visible} ${label}` : `${label} total unavailable`;
+}
+
 function ChatWorkSpinner({ small = false }: { small?: boolean }) {
   return (
     <span
@@ -3551,7 +3565,9 @@ export function WorkspaceChatWorkSurface({
     [selection],
   );
   const chatKey = selection.chatKey ?? '__none__';
-  const backlogCount = selection.items.length;
+  const backlogCount = backlogGroups.some((group) => group.total === null)
+    ? null
+    : backlogGroups.reduce((sum, group) => sum + (group.total ?? 0), 0);
   const codexTargets = chat ? buildChatWorkCodexTargets(chat.identity) : null;
 
   const scrollStoreRef = useRef<MessageScrollStore>(createMessageScrollStore(chatKey));
@@ -3852,8 +3868,11 @@ export function WorkspaceChatWorkSurface({
             >
               <History size={14} aria-hidden="true" />
               <span>Backlog</span>
-              <span className="tl-cw-count" aria-label={`${backlogCount} backlog items`}>
-                {backlogCount}
+              <span
+                className="tl-cw-count"
+                aria-label={backlogCountLabel(backlogCount, selection.items.length, 'backlog items')}
+              >
+                {backlogCountText(backlogCount, selection.items.length)}
               </span>
             </button>
             {codexTargets && (onOpenScopedCodex || onOpenCodex) ? (
@@ -4265,13 +4284,26 @@ export function WorkspaceChatWorkSurface({
                 >
                   <ChatWorkStatusDot tone={backlogStatusTone(group.status)} />
                   <span>{BACKLOG_STATUS_LABELS[group.status]}</span>
-                  <span className="tl-cw-backlog-overview-num">{group.items.length}</span>
+                  <span
+                    className="tl-cw-backlog-overview-num"
+                    aria-label={backlogCountLabel(group.total, group.items.length, 'items')}
+                  >
+                    {backlogCountText(group.total, group.items.length)}
+                  </span>
                 </span>
               ))}
             </div>
 
             {backlogGroups.map((group) => {
               const isCollapsibleHistory = group.status === 'done';
+              const groupCount = (
+                <span
+                  className="tl-cw-backlog-count"
+                  aria-label={backlogCountLabel(group.total, group.items.length, 'items')}
+                >
+                  {backlogCountText(group.total, group.items.length)}
+                </span>
+              );
               const renderGroupItem = (
                 item: (typeof group.items)[number],
               ) => (
@@ -4334,6 +4366,20 @@ export function WorkspaceChatWorkSurface({
                   </div>
                 </details>
               );
+              const renderGroup = () => (
+                <>
+                  {group.total !== null && group.items.length < group.total ? (
+                    <p className="tl-cw-backlog-empty">
+                      Showing {group.items.length} of {group.total} {group.label} items.
+                    </p>
+                  ) : group.items.length === 0 ? (
+                    <p className="tl-cw-backlog-empty">
+                      {group.total === 0 ? `No ${group.label.toLowerCase()} items.` : 'No items in this view.'}
+                    </p>
+                  ) : null}
+                  {group.items.map(renderGroupItem)}
+                </>
+              );
 
               if (isCollapsibleHistory) {
                 return (
@@ -4361,7 +4407,7 @@ export function WorkspaceChatWorkSurface({
                           )}
                           <ChatWorkStatusDot tone={backlogStatusTone(group.status)} />
                           <span>{BACKLOG_STATUS_LABELS[group.status]}</span>
-                          <span className="tl-cw-backlog-count">{group.items.length}</span>
+                          {groupCount}
                         </button>
                       </h3>
                     </header>
@@ -4371,15 +4417,7 @@ export function WorkspaceChatWorkSurface({
                       className="tl-cw-backlog-list"
                       hidden={!doneExpanded}
                     >
-                      {doneExpanded ? (
-                        group.items.length === 0 ? (
-                          <p className="tl-cw-backlog-empty">
-                            No {group.label.toLowerCase()} items.
-                          </p>
-                        ) : (
-                          group.items.map(renderGroupItem)
-                        )
-                      ) : null}
+                      {doneExpanded ? renderGroup() : null}
                     </div>
                   </section>
                 );
@@ -4395,16 +4433,10 @@ export function WorkspaceChatWorkSurface({
                   <header className="tl-cw-backlog-heading">
                     <ChatWorkStatusDot tone={backlogStatusTone(group.status)} />
                     <h3>{BACKLOG_STATUS_LABELS[group.status]}</h3>
-                    <span className="tl-cw-backlog-count">{group.items.length}</span>
+                    {groupCount}
                   </header>
 
-                  {group.items.length === 0 ? (
-                    <p className="tl-cw-backlog-empty">No {group.label.toLowerCase()} items.</p>
-                  ) : (
-                    <div className="tl-cw-backlog-list">
-                      {group.items.map(renderGroupItem)}
-                    </div>
-                  )}
+                  <div className="tl-cw-backlog-list">{renderGroup()}</div>
                 </section>
               );
             })}

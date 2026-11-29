@@ -768,6 +768,8 @@ export interface WorkspaceChatWorkBounds {
 export interface WorkspaceChatWork {
   identity: WorkspaceChatIdentity;
   availability: 'available' | 'unavailable';
+  /** Durable per-status totals before bounding item rows. */
+  status_counts?: WorkspaceBacklogStatusCounts;
   items: BacklogItem[];
   events: WorkspaceBacklogEvent[];
   worker_presence: WorkspaceBacklogWorkerPresence[];
@@ -777,6 +779,8 @@ export interface WorkspaceChatWork {
   decision_badges?: WorkspaceDecisionBadge[];
   bounds: WorkspaceChatWorkBounds;
 }
+
+export type WorkspaceBacklogStatusCounts = Record<WorkspaceBacklogStatus, number>;
 
 export interface WorkspaceSnapshot {
   schema_version: 1;
