@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fs_safety::{validate_absolute_no_symlink_components, validate_existing_canonical_dir};
-use crate::git::{open_existing_private_lock_file, validate_sha256_hex_digest};
+use crate::git::{current_euid, open_existing_private_lock_file, validate_sha256_hex_digest};
 use crate::spec::validate_repo_relative_path;
 use crate::WorkerError;
 
@@ -134,8 +134,11 @@ fn invalid(detail: &str) -> WorkerError {
 
 fn existing_private_directory(path: &Path) -> Result<PathBuf, WorkerError> {
     let canonical = validate_existing_canonical_dir(path, "private archive parent")?;
-    if fs::metadata(&canonical)?.permissions().mode() & 0o777 != 0o700 {
-        return Err(invalid("archive parent must be an existing 0700 directory"));
+    let metadata = fs::symlink_metadata(&canonical)?;
+    if !metadata.is_dir() || metadata.mode() & 0o7777 != 0o700 || metadata.uid() != current_euid() {
+        return Err(invalid(
+            "archive parent must be an existing 0700 directory owned by the caller",
+        ));
     }
     Ok(canonical)
 }

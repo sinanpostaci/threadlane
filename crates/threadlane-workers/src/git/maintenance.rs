@@ -186,11 +186,7 @@ fn validate_checkout(
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
         DEFAULT_GIT_COMMAND_TIMEOUT_MS,
     )?;
-    let index_hides_paths = index.stdout_bytes.split(|byte| *byte == 0).any(|line| {
-        line.first()
-            .is_some_and(|tag| tag.is_ascii_lowercase() || *tag == b'S')
-    });
-    if index_hides_paths
+    if !checkout_entries_match_index(&checkout, &index.stdout_bytes)?
         || !is_worktree_clean(&checkout, DEFAULT_GIT_COMMAND_TIMEOUT_MS)?
         || resolve_commit_sha(&checkout, "HEAD")? != manifest.base_commit
     {
@@ -198,6 +194,58 @@ fn validate_checkout(
             "checkout contains local changes, ignored files, hidden index entries or commits beyond its base"));
     }
     Ok(())
+}
+
+// Git status omits empty directories and special files. Every physical entry
+// must match one index path or an ancestor of it, except for Git's link file.
+fn checkout_entries_match_index(root: &Path, index: &[u8]) -> Result<bool, WorkerError> {
+    let index = std::str::from_utf8(index)
+        .map_err(|_| WorkerError::InvalidSpec("checkout index paths are not UTF-8".into()))?;
+    let mut files = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    for entry in index.split_terminator('\0') {
+        let (tag, path) = entry
+            .split_once(' ')
+            .ok_or_else(|| WorkerError::InvalidSpec("unexpected checkout index listing".into()))?;
+        if tag.len() != 1 || tag == "S" || tag.as_bytes()[0].is_ascii_lowercase() {
+            return Ok(false);
+        }
+        let path = Path::new(path);
+        files.insert(path);
+        dirs.extend(
+            path.ancestors()
+                .skip(1)
+                .filter(|parent| !parent.as_os_str().is_empty()),
+        );
+    }
+
+    let mut visited = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).expect("checkout descendant");
+            visited += 1;
+            if visited > DEFAULT_MAX_SCAN_ENTRIES
+                || relative.components().count() > DEFAULT_MAX_SCAN_DEPTH
+            {
+                return Err(WorkerError::InvalidSpec(
+                    "checkout filesystem scan exceeds its bounds".into(),
+                ));
+            }
+            let ty = entry.file_type()?;
+            if relative == Path::new(".git") && ty.is_file() {
+                continue;
+            }
+            if ty.is_dir() && dirs.contains(relative) {
+                pending.push(path);
+            } else if !((ty.is_file() || ty.is_symlink()) && files.contains(relative)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn local_process_roots() -> Result<Vec<PathBuf>, WorkerError> {
@@ -243,7 +291,15 @@ fn canonical_protected_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, WorkerEr
 }
 
 fn is_protected(checkout: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| root.starts_with(checkout))
+    roots
+        .iter()
+        .any(|root| root.starts_with(checkout) || checkout.starts_with(root))
+}
+
+fn contains_process_cwd(checkout: &Path, working_directories: &[PathBuf]) -> bool {
+    working_directories
+        .iter()
+        .any(|dir| dir.starts_with(checkout))
 }
 
 fn check_inactive_manifest(manifest: &WorktreeManifest) -> Result<(), WorkerError> {
@@ -507,14 +563,19 @@ fn cleanup_worktree_inner(
     }
     prove_merged(manifest)?;
     if exists {
-        validate_checkout(manifest, &common)?;
-        if is_protected(&manifest.checkout_path, &roots)
-            || is_protected(&manifest.checkout_path, &local_process_roots()?)
-        {
+        if is_protected(&manifest.checkout_path, &roots) {
             return Err(refusal(
                 id,
                 CleanupRefusalReason::ActiveJob,
-                "worktree is a protected chat root or is in use by a local process",
+                "worktree overlaps a protected chat root",
+            ));
+        }
+        validate_checkout(manifest, &common)?;
+        if contains_process_cwd(&manifest.checkout_path, &local_process_roots()?) {
+            return Err(refusal(
+                id,
+                CleanupRefusalReason::ActiveJob,
+                "worktree is in use by a local process",
             ));
         }
         if fresh_intent {
@@ -716,7 +777,7 @@ pub fn worktree_inventory(
             InventoryDisposition::Protected
         } else if process_roots
             .as_ref()
-            .is_ok_and(|roots| is_protected(path, roots))
+            .is_ok_and(|roots| contains_process_cwd(path, roots))
         {
             InventoryDisposition::InUse
         } else if process_roots.is_err() || !host_state_known {
@@ -974,6 +1035,82 @@ mod tests {
         assert!(cleanup_worktree(&request).is_err());
         assert_eq!(branch_tip(&manifest).unwrap(), Some(head));
         assert!(manifest.manifest_path.is_file());
+    }
+
+    #[test]
+    fn explicitly_protected_chat_roots_cover_ancestors_and_descendants() {
+        let fixture = Fixture::new();
+        let (manifest, request) = fixture.worktree(&fixture.base, "chat-overlap");
+        let nested = manifest.checkout_path.join("chat");
+        fs::create_dir(&nested).unwrap();
+        let ancestor = fixture.area.join("checkouts/tasks");
+        for root in [nested, ancestor] {
+            let roots = [root];
+            assert_eq!(
+                worktree_inventory(&fixture.repository, &fixture.area, &roots)
+                    .unwrap()
+                    .checkout_counts[&InventoryDisposition::Protected],
+                1
+            );
+            assert!(matches!(
+                cleanup_worktree_with_protected_roots(&request, &roots),
+                Err(WorkerError::CleanupRefused {
+                    reason: CleanupRefusalReason::ActiveJob,
+                    ..
+                })
+            ));
+            assert!(manifest.checkout_path.is_dir());
+        }
+    }
+
+    #[test]
+    fn untracked_empty_directories_and_special_files_are_not_cleanup_candidates() {
+        let fixture = Fixture::new();
+        let (manifest, request) = fixture.worktree(&fixture.base, "untracked-directory");
+        let empty = manifest.checkout_path.join("unknown/nested");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(
+            is_worktree_clean(&manifest.checkout_path, DEFAULT_GIT_COMMAND_TIMEOUT_MS).unwrap()
+        );
+
+        let check_preserved = || {
+            let inventory = worktree_inventory(&fixture.repository, &fixture.area, &[]).unwrap();
+            assert_eq!(
+                inventory
+                    .checkout_counts
+                    .get(&InventoryDisposition::CleanupCandidate),
+                None
+            );
+            assert_eq!(inventory.checkout_counts[&InventoryDisposition::Dirty], 1);
+            assert!(matches!(
+                cleanup_worktree(&request),
+                Err(WorkerError::CleanupRefused {
+                    reason: CleanupRefusalReason::DirtyWorktree,
+                    ..
+                })
+            ));
+            assert!(manifest.manifest_path.is_file());
+            assert!(!manifest.manifest_path.with_extension("cleanup").exists());
+            assert_eq!(
+                branch_tip(&manifest).unwrap().as_deref(),
+                Some(fixture.base.as_str())
+            );
+        };
+        check_preserved();
+        assert!(empty.is_dir());
+        fs::remove_dir_all(manifest.checkout_path.join("unknown")).unwrap();
+
+        let fifo = manifest.checkout_path.join("untracked.fifo");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(
+            is_worktree_clean(&manifest.checkout_path, DEFAULT_GIT_COMMAND_TIMEOUT_MS).unwrap()
+        );
+        check_preserved();
+        assert!(fifo.exists());
     }
 
     #[test]

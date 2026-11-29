@@ -486,15 +486,17 @@ multiple private work areas, inspect each of those areas separately.
 Inventory reports Git registrations, managed branch counts, unregistered entries in the
 selected work area, and cleanup dispositions. Known open chats, visible same-user Linux
 process working directories, dirty checkouts, unmerged bases and unresolved ownership stay
-protected. A candidate is a snapshot for review. Pass the same protected roots to cleanup,
-which rechecks the selected checkout before changing it. Reported bytes are logical sizes.
+protected. A protected chat root also protects its ancestor and descendant checkouts.
+A candidate is a snapshot for review. Pass the same protected roots to cleanup, which
+rechecks the selected checkout before changing it. Reported bytes are logical sizes.
 Work-area, checkout, Git and build measurements can overlap and cannot be added to estimate
 space that will be freed. Only Git-ignored top-level target and node_modules directories
 appear as build data. Unknown or incomplete size scans return null.
 
 The optional store arguments inspect existing plan and approval directories. Legacy JSON
 shows the observed record count and the conversion thresholds. Indexed ledgers show marker
-and companion sizes, including any journal, from filesystem metadata. An unrecognized or incomplete layout is reported as uncertain.
+and companion sizes, including any journal, from filesystem metadata. An unrecognized
+or incomplete layout is reported as uncertain.
 
     threadlane-worker cleanup --work-area /abs/work-area --worktree-id WORKTREE_ID \
       --protected-root /abs/open-chat-checkout
@@ -511,7 +513,7 @@ Worker work.
 To preserve delivery evidence, obtain SHA-256 pins from the original verified receipt
 and files. Select the ownership manifest or other supporting records explicitly if
 needed. The source root must contain all selected files. The archive and restore parent
-directories must already exist with mode 0700.
+directories must already exist with mode 0700 and be owned by the caller.
 
     threadlane-worker archive-create --source-root /abs/source \
       --archive /abs/private/delivery.tla --receipt receipt.json=RECEIPT_SHA256 \

@@ -816,7 +816,7 @@ pub fn ensure_worktree_job_inactive_readonly(
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn current_euid() -> u32 {
+pub(crate) fn current_euid() -> u32 {
     // SAFETY: `geteuid` is a thread-safe POSIX syscall taking no arguments.
     unsafe { libc::geteuid() }
 }
