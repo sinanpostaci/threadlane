@@ -1617,8 +1617,9 @@ exit 0
     // Clean up the actually owned descendant before any assertion can panic. Only signal its
     // own group after confirming the group is alive for this PID and differs from the worker's.
     if let Some(pgid) = escaped_pid_i32.filter(|_| escaped_owns_separate_group) {
+        // Preserve the full negative group ID for procps kill.
         let _ = Command::new("kill")
-            .args(["-9", &format!("-{pgid}")])
+            .args(["-9", "--", &format!("-{pgid}")])
             .status();
     }
     let _ = Command::new("kill")
