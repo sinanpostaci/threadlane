@@ -97,7 +97,10 @@ jobs:
           df -h .
 
       - name: Run root Rust workspace test shard
-        run: python scripts/run-ci-check.py --timeout-seconds 1800 -- cargo nextest run --workspace --locked --profile ci --partition hash:${{ matrix.shard }}/4
+        run: >-
+          bash scripts/run-ci-with-private-proc.sh
+          python scripts/run-ci-check.py --timeout-seconds 1800 --
+          cargo nextest run --workspace --locked --profile ci --partition hash:${{ matrix.shard }}/4
 
       - name: Run root Rust workspace doctests
         if: ${{ matrix.shard == 1 }}

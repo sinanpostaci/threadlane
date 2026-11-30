@@ -267,12 +267,22 @@ binary member, removes the archive, and appends only that binary directory to
 `GITHUB_PATH`. No floating third-party install action or source compilation of
 Nextest is used.
 
-Each shard executes its disjoint partition of the root workspace tests under
-the outer `scripts/run-ci-check.py` wrapper (covering both compilation and test
-execution with a 30-minute hard ceiling):
+The Linux worker cleanup gate and Linux root test jobs use
+`scripts/run-ci-with-private-proc.sh`. It uses noninteractive `sudo` to mount
+a private `/proc` in a new PID namespace, then drops privileges before running
+the test command as the original runner user. Fixture
+processes stay visible to occupancy checks. Unrelated runner processes with
+unreadable working directories stay outside the namespace. Use this launcher
+for disposable tests only. Actual worktree cleanup requires a complete view
+of the processes that can use the worktree.
+
+Each shard runs its partition with a 30-minute hard ceiling for compilation
+and test execution. This example runs the first shard.
 
 ```sh
-python3 scripts/run-ci-check.py --timeout-seconds 1800 -- cargo nextest run --workspace --locked --profile ci --partition hash:<shard>/4
+bash scripts/run-ci-with-private-proc.sh \
+  python3 scripts/run-ci-check.py --timeout-seconds 1800 -- \
+  cargo nextest run --workspace --locked --profile ci --partition hash:1/4
 ```
 
 Because `cargo nextest` does not execute Rust documentation tests, shard 1
@@ -315,9 +325,14 @@ concurrency group is distinct from the packaging workflow's group and cancels an
 older run for the same pull request or ref. There is no path filter, so required
 checks are always scheduled for matching pull requests.
 
-After both formatting checks, the `linux-source-validation` job still runs
-`cargo test --locked -p threadlane-workers --test worker_and_git_foundation -- --test-threads=1`
-as an early signal before root Clippy, followed by the offline CI-wrapper checks:
+After both formatting checks, the `linux-source-validation` job runs the
+worker cleanup regression gate before root Clippy and the offline CI-wrapper
+checks.
+
+```sh
+bash scripts/run-ci-with-private-proc.sh \
+  cargo test --locked -p threadlane-workers --test worker_and_git_foundation -- --test-threads=1
+```
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_run_ci_check.py -v
@@ -337,7 +352,9 @@ If `.github/workflows/packaging.yml` is called in source-only mode without
 60-minute hard maximum:
 
 ```sh
-python3 scripts/run-ci-check.py --timeout-seconds 3600 -- cargo test --workspace --locked -- --test-threads=1
+bash scripts/run-ci-with-private-proc.sh \
+  python3 scripts/run-ci-check.py --timeout-seconds 3600 -- \
+  cargo test --workspace --locked -- --test-threads=1
 ```
 
 `scripts/run-ci-check.py` is POSIX-only and executes argv directly without a
@@ -347,10 +364,9 @@ only the explicit hard deadline; quiet output does not cancel a command. On
 timeout it sends SIGTERM and then a bounded SIGKILL only while the original
 child is still live, returns 124, and never reports success. It drains inherited
 output pipes for a bounded interval after child exit and reports incomplete
-cleanup nonzero without claiming escaped descendants were killed. This is CI
-supervision only, not Threadlane model or runtime timeout policy. Manual and
-non-Linux fallback steps keep the original exact cargo commands without the
-wrapper and use the `(manual packaging)` label suffix.
+cleanup nonzero without claiming escaped descendants were killed. This policy
+applies to CI commands. The manual Linux packaging job runs its serial root
+tests with the private PID namespace and the existing job deadline.
 
 Both the `linux-source-validation` quality job and the four `linux-root-tests`
 shards set `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, and
@@ -393,11 +409,10 @@ the standalone `apps/desktop/src-tauri` workspace's formatting, Clippy, and
 serial tests with `CARGO_TARGET_DIR=target/desktop`. That target directory is
 separate from the root workspace's `target/` directory. It finishes with the
 offline packaging tests, the desktop release wrapper, the CLI release build,
-artifact staging, and a short-lived workflow artifact upload. Both the
-source-only and manual `(manual packaging)` root-test steps honor
-`!inputs.skip_root_tests`, while manual full-artifact and non-Linux jobs keep
-their original un-sharded `cargo test --workspace --locked -- --test-threads=1`
-and Tauri test commands by default.
+artifact staging, and a short-lived workflow artifact upload. All root-test
+steps honor `!inputs.skip_root_tests`. Manual packaging runs the unsharded
+`cargo test --workspace --locked -- --test-threads=1` and the standalone
+Tauri test command by default.
 
 On a POSIX shell, the equivalent local validation commands are:
 

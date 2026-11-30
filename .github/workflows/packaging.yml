@@ -173,7 +173,10 @@ jobs:
 
       - name: Run Linux worker cleanup regressions
         if: ${{ inputs.skip_artifacts && runner.os == 'Linux' }}
-        run: cargo test --locked -p threadlane-workers --test worker_and_git_foundation -- --test-threads=1
+        run: >-
+          bash scripts/run-ci-with-private-proc.sh
+          cargo test --locked -p threadlane-workers
+          --test worker_and_git_foundation -- --test-threads=1
 
       - name: Run root Rust workspace Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -189,10 +192,17 @@ jobs:
 
       - name: Run root Rust workspace tests
         if: ${{ !inputs.skip_root_tests && inputs.skip_artifacts && runner.os == 'Linux' }}
-        run: python scripts/run-ci-check.py --timeout-seconds 3600 -- cargo test --workspace --locked -- --test-threads=1
+        run: >-
+          bash scripts/run-ci-with-private-proc.sh
+          python scripts/run-ci-check.py --timeout-seconds 3600 --
+          cargo test --workspace --locked -- --test-threads=1
+
+      - name: Run root Rust workspace tests (Linux packaging)
+        if: ${{ !inputs.skip_root_tests && !inputs.skip_artifacts && runner.os == 'Linux' }}
+        run: bash scripts/run-ci-with-private-proc.sh cargo test --workspace --locked -- --test-threads=1
 
       - name: Run root Rust workspace tests (manual packaging)
-        if: ${{ !inputs.skip_root_tests && (!inputs.skip_artifacts || runner.os != 'Linux') }}
+        if: ${{ !inputs.skip_root_tests && runner.os != 'Linux' }}
         run: cargo test --workspace --locked -- --test-threads=1
 
       - name: Run standalone Tauri workspace tests
