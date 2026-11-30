@@ -1,27 +1,112 @@
 # Threadlane
 
-Threadlane is a local execution middleware and control plane designed to work alongside a native Codex conversation. The user remains in their native Codex chat while Threadlane owns validated task state, durable event streams, revision checks, and process supervision.
+[![Linux CI on main](https://github.com/sinanpostaci/threadlane/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sinanpostaci/threadlane/actions/workflows/ci.yml?query=branch%3Amain)
 
-Everyday planning, questions, Steer, and work follow-up belong in Codex. The
-desktop is an optional observer and configuration surface. Initial pairing and
-trusted scope approval remain explicit setup boundaries; ordinary work should
-not require switching to the panel for each task. See
-[session lifecycle and its current limits](docs/SESSION-LIFECYCLE.md).
+Threadlane lets you give a coding task to a Worker from your project chat and
+follow it through to a tested delivery. In Codex, the assistant you are talking
+to is the **Coworker**. It can track work itself or ask you to approve a Worker
+with a specific model, edit scope and time limit. Threadlane runs the Worker in
+a separate Git worktree and keeps the result and its acceptance record with the
+original chat.
 
-> **Current product:** the minimal chat-centered MVP passed its qualified
-> Linux/NixOS acceptance on 2026-11-13. Native Codex remains the Coworker;
-> Threadlane shows one chat event stream, a small Todo/Doing/Done/Blocked backlog,
-> and real fresh activity. Ordinary work has no mandatory Jobs, Orchestrator,
-> Reviewer or Closure stage. Read the [current contract](docs/MINIMAL-CHAT-MVP.md)
-> and [dated acceptance report](docs/MINIMAL-CHAT-MVP-ACCEPTANCE-2026-11-13.md) for
-> exact artifact/model/platform boundaries. Source publication does not activate
-> a host system upgrade.
+## Start in Codex
 
-The milestone sections below preserve earlier implementation history and optional
-capabilities. Their historical limitations and multi-role workflows do not
-replace the current minimal product contract or impose mandatory roles on it.
+The primary desktop workflow runs on Linux/NixOS. From a checkout with Nix
+flakes enabled, launch the desktop with `nix run .#threadlane-desktop`. For the
+CLI, use `nix run .#threadlane -- --help`. [Installation and packaging](docs/INSTALL.md)
 
----
+1. In Threadlane, open **Settings → Codex integration** and select **Recheck**.
+   Use **Apply setup** if offered. This registers the local Model Context
+   Protocol (MCP) server and installs the bundled Codex skill.
+2. Open a Codex chat in your existing project. Try
+   `Use $threadlane to track a task in this chat: check the project README.`
+   The Coworker can handle this task itself. In Threadlane, select the chat
+   under **Projects → Active** and open **Backlog** to see its record.
+3. When you want a Worker, use **Tools → Choose models → Add selected models**.
+   In **Profiles → New profile → Worker defaults**, choose the model and effort,
+   then save the profile. Name it in chat or use **Set default**.
+
+[First-use walkthrough](docs/FIRST-USE.md) · [Daily-use checklist](docs/DAILY-USE-CHECKLIST.md)
+
+## Give a Worker a task
+
+For a small first run, choose an existing Git project and an edit whose
+acceptance check fits in the request.
+
+> Use Threadlane to write `state=ready` followed by one newline to `STATUS.txt`.
+> Use my default Worker profile. Show me the scope before starting, then verify
+> that this is the only changed file and its contents are exactly 12 bytes.
+
+Review the repository, base commit, allowed paths, model, effort, time budget
+and acceptance check. Approving that scope allows the guarded start. When the
+Worker finishes, Threadlane saves the result and notifies the Coworker. The
+Coworker acknowledges the notification, checks the delivered files and runs the
+agreed test. Acceptance records **Done**. Applying the change to your main
+branch, merging or pushing requires a separate decision. If the chat disconnects,
+resume the original chat so the Coworker can recover the existing run and receipt.
+[Worker quickstart](docs/ORDINARY-WORKER-QUICKSTART.md) · [Recovery](docs/RECOVERY.md)
+
+If the project checkout contains protected local configuration, keep those
+settings in place. Before registering native review, you can select a clean
+linked worktree of the same repository at the approved commit and verify the
+required source files there. If registration has already refused the source,
+stop before launch and confirm the new source selection with the user.
+[Source preparation](docs/ORDINARY-WORKER-CLOSURE.md)
+
+## What you can see and configure
+
+- **Project and chat activity.** The desktop and tray show recent agent activity.
+  The backlog keeps **Todo**, **Doing**, **Done** and **Blocked**. A **Working**
+  indicator needs a fresh observation. **Needs you** identifies an open request
+  for your input. [Desktop workspace](docs/PROJECTS-VIEW.md)
+- **Optional advice and planning.** Ask the Advisor about an architectural
+  choice or use the Orchestrator when a change affects the plan or its
+  dependencies. A review finding within the original scope can go straight to
+  a targeted correction. [Coworker operating guide](docs/MCP-OPERATING-GUIDE.md)
+- **Difficulty forecasts.** A profile can select Jev or OpenAI Decisions.
+  When preparing a task marked uncertain, coupled or spanning multiple
+  components, Threadlane can consult that provider if at least two distinct
+  Worker choices are usable. With the advisor off or a single effective choice,
+  it skips the automatic request. When consulted, the provider and its forecast
+  appear on the matching task.
+  The approved Worker model and effort stay fixed. [Decision advisor](docs/PROFILE-ADVISOR.md)
+- **Maintenance.** Inspect disk usage and worktrees before cleanup. The packaged
+  `threadlane-worker` can archive selected delivery files and receipts, verify
+  the archive and restore it later. [Worker maintenance](docs/WORKERS.md#trusted-local-maintenance)
+
+## Desktop client support
+
+Keep conversations in the existing project for the repository. A separate chat
+gets its own binding and backlog. Create a new visible project only when the
+user asks for one.
+
+| Client | Verified workflow | Current limit |
+| --- | --- | --- |
+| Codex Desktop on Linux/NixOS | Pair a project chat, approve a Worker, receive its result, verify delivery and record Done. | An open chat can keep its previous MCP process after an upgrade. Compare **Settings → Codex integration → Package and guide identity** with the guide served in that chat. |
+| OpenCode Desktop 2.4.2 | In the opt-in pilot, the original open session retrieved the result, acknowledged it and recorded one Done. The Worker used a real provider and a deterministic fixture drove the chat turns. | Returning to a pinned conversation is user-initiated. Automatic delivery to an idle, busy or closed chat is unqualified. |
+| Antigravity Desktop 2.35.2 on Linux | In the signed-in, operator-assisted pilot, a real Worker delivered to the original open chat. A second chat reused the project with its own identity. | Automatic return to a background chat and recovery of its Worker after an App or backend restart remain unverified. |
+
+[Codex product contract](docs/MINIMAL-CHAT-MVP.md) · [OpenCode and Antigravity setup and acceptance](docs/EXTERNAL-CHAT-PROTOTYPES.md)
+
+## Development and validation
+
+Use `nix develop` for the Rust workspace or `nix develop .#desktop` for the
+desktop. For UI iteration, run `npm ci --prefix apps/desktop` and
+`npm --prefix apps/desktop run dev` inside the desktop shell. Vite reloads the
+frontend as you edit. Use the native app for MCP, window and tray checks.
+[Desktop development](docs/DESKTOP.md)
+
+Linux CI runs the Rust workspace in four parallel test groups and checks the
+frontend and Tauri application. The release workflow separately runs the
+production browser suite and a NixOS/Wayland guest against the same source.
+The automatic source workflow marks that release job **Skipped**.
+[CI and packaging workflows](docs/INSTALL.md#ci-workflows) · [Roadmap](docs/ROADMAP.md)
+
+<details>
+<summary>Earlier milestones, protocol details and operator CLI examples</summary>
+
+The following notes describe earlier implementations and optional operator
+workflows. The setup and client support sections above describe everyday use.
 
 ## Earlier milestones and optional capabilities
 
@@ -69,11 +154,11 @@ replace the current minimal product contract or impose mandatory roles on it.
   Current Nix profile discovery avoids stale desktop-bundled Codex paths. See
   [tool installations](docs/TOOL-INSTALLATIONS.md).
 
-- **First-use checks and recovery overview**: Settings → Connections shows a read-only local
+- **First-use checks and recovery overview**: The earlier Settings → Connections screen provided a read-only local
   setup checklist for installed tools, model/effort assignments, saved profiles
   and the selected real runtime binding, plus the startup `mcp_servers.threadlane`
   registration status (`threadlane-codex-setup`) with explicit Recheck/Retry
-  controls and separate conversation pairing status. Startup also installs or updates
+  controls and separate conversation pairing status. Current setup lives in Settings → Codex integration. Startup also installs or updates
   the owned user-level `$threadlane` skill, with optional `profile=...`, independently
   of MCP pairing and planning/execution approval. Manual skill edits are preserved.
   Activity highlights uncertain or unsuccessful recent runs and evidence review,
@@ -89,8 +174,8 @@ replace the current minimal product contract or impose mandatory roles on it.
   prefix with `workflow ...`, `flow ...`, `session ...` or `advice ...` for
   everyday commands. Executables are fixed package siblings and bound scope
   flags cannot be overridden. The router itself does not create stores, start a
-  daemon, grant approval, or call a provider; the advice sibling contacts Jev
-  only for explicit `classify` or `models`. See
+  daemon, grant approval, or call a provider. The advice sibling routes
+  classification to the selected provider. Its `models` command lists Jev models. See
   [native context commands](docs/NATIVE-CONTEXT.md).
 
 - **Shadow difficulty advice**: `threadlane-advice` and the `advice` context
@@ -101,7 +186,7 @@ replace the current minimal product contract or impose mandatory roles on it.
   See [Jev shadow advice](docs/JEV-SHADOW.md).
 
 - **Optional decision advisor**: Profiles may reference a global decision API
-  model separately from the five execution roles (`Orchestrator`, `Architect`,
+  model separately from the five execution roles (`Orchestrator`, `Advisor` (historically `Architect`),
   `Worker` / canonical `coder`, `Reviewer`, and `Closure`). User-facing surfaces
   display `Worker` for task execution (`WorkflowRole::display_label`, `catalog`
   `role_label: "Worker"`, and CLI/`save_draft` `"worker"` input normalization) while
@@ -289,6 +374,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_live_w
 ```
 
 ---
+
+</details>
 
 ## AI-Assisted Development Note
 

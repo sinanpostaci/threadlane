@@ -11,8 +11,8 @@ checkout; the existing development shells remain the normal development path.
 | --- | --- |
 | Python desktop build wrapper | Ten offline fixture tests pass. |
 | Nix CLI package | Source build passed using the root `Cargo.lock`. Includes `threadlane`, the paired `threadlane-native-mcp` bootstrap, and the trusted `threadlane-context`, `threadlane-workflow`, `threadlane-session`, approval and operator commands. |
-| Nix desktop package | Linux source build passed with the standalone Tauri lockfile, a separately built frontend, and explicit Cargo build subdirectory. The resulting executable's `--help` passed. The latest native window creation was observed; visual human acceptance of the current window is still pending. |
-| GitHub Actions workflows | All 902 default tests, separate doctest checks, Python helper tests and workflow syntax checks pass locally. Four bounded Nextest shards replace the monolithic root test step. Hosted qualification of this layout and manual packaging remain pending; see [CI workflows](#ci-workflows). |
+| Nix desktop package | At `a0ec6af`, the packaged frontend passed all 85 production browser cases and the isolated NixOS/Wayland guest passed all 15 checks. CLI, desktop and guest carried the same source revision. |
+| GitHub Actions workflows | At `a0ec6af`, four Linux shards passed 1,659 Rust workspace tests. The separate source job passed frontend and Tauri checks. [Hosted Linux run](https://github.com/sinanpostaci/threadlane/actions/runs/46391461891) · [CI workflows](#ci-workflows) |
 | Desktop runtime | The standalone M4 Linux binary builds and passes all-target Clippy. The earlier native Wayland preview rendered successfully. Current Tools/Profiles and History browser checks use explicit DEV fixtures; they do not prove native chat pairing. |
 
 The locked npm dependency hash is recorded in:
@@ -167,9 +167,18 @@ touch the network.
 
 ## CI workflows
 
-Two workflows cover source validation. Neither publishes a release, signs an
-artifact, uses repository secrets, creates a system installer, or modifies a
-host. Three automatic Linux runs have now stopped without a complete pass. The
+The automatic Linux workflow checks pull requests and pushes to `main`. In the
+[run for `4416887`](https://github.com/sinanpostaci/threadlane/actions/runs/46389986875),
+six tests failed across the four Rust shards when unrelated tests ran inside
+the private process namespace used by worktree cleanup fixtures. At `a0ec6af`
+only the eight tests that need complete process visibility use that namespace.
+All four shards and the source job passed. The browser and Wayland release job
+runs separately when packaging artifacts are requested.
+[Passing run](https://github.com/sinanpostaci/threadlane/actions/runs/46391461891)
+
+### Earlier validation checkpoints
+
+In earlier Linux runs, the
 [first run](https://github.com/sinanpostaci/threadlane/actions/runs/42235190924)
 failed while compiling Rust test binaries because the runner ran out of disk
 space; no test assertion was established. The
@@ -212,7 +221,7 @@ quality/frontend/Tauri job succeeded. This qualifies that exact Linux source
 checkpoint; later runtime changes need their own validation. Manual packaging,
 macOS/Windows and installed live runtime acceptance remain unqualified.
 
-Local validation covered all **902 default tests** without repeating successful
+Local validation at that earlier checkpoint covered all **902 default tests** without repeating successful
 cases: 561 passed before a bounded single-group comparison hit its 20-minute
 global ceiling; four complementary partitions covered the remaining cases.
 The one multi-phase driver case reached the initial five-minute limit and then
