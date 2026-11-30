@@ -302,13 +302,16 @@ physical/MCP time. Reject inner EventBatch JSON over 49152 UTF-8 bytes or an
 invalid `step_seq` before ACK. For the supported compact native review path, call
 `ordinary_review_scope` before start with the real approval, task and item IDs
 and only the exact source files explicitly authorized by the human, or an empty
-list. This opt-in route supports small exact-file deliveries only: every frozen
-write path must change to a bounded regular UTF-8 file. For broader allowlists,
-optional unchanged paths, binary files or deletions, choose the existing per-tool
-guarded ordinary route and suitable bounded physical inspection before dispatch;
-the legacy composite also requires every frozen write path to change. This freezes
-a source baseline and original connection/package/guide/source identity; it does
-not authorize the Worker. At a real callback call `ordinary_review_notice({approval_id})`
+list. This opt-in route supports small exact-file deliveries. When
+`required_changed_paths` is unset, every frozen write path must change. When
+it is frozen, all required paths must change and optional paths may remain
+unchanged or absent. At least one file must change, and every changed file
+must be a bounded regular UTF-8 file within the frozen write paths. Choose the
+existing per-tool guarded ordinary route and suitable bounded physical inspection
+before dispatch for broader allowlists, binary files or deletions. The legacy
+composite requires every frozen write path to change. The native route freezes
+a source baseline and original connection/package/guide/source identity without
+granting authority. At a real callback call `ordinary_review_notice({approval_id})`
 directly as the first operation. It verifies the original origin before effects,
 validates and ACKs actual pages, reconciles the original result and prepares physical
 evidence. `awaiting_terminal` waits for a further real callback; missing, stale,
