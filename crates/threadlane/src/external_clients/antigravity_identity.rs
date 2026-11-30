@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::linux::{self, Process};
@@ -18,7 +19,8 @@ const APP_BACKEND_HASH: &str = "3fb3d3082b6fa42cbdd13d055bfc73d099426bd523395cb3
 const MAX_APP_THREADS: usize = 512;
 const MAX_THREAD_CHILDREN_BYTES: usize = 4096;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileIdentity {
     device: u64,
     inode: u64,
@@ -39,7 +41,8 @@ impl From<Metadata> for FileIdentity {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FilePin {
     path: PathBuf,
     identity: FileIdentity,
@@ -91,7 +94,8 @@ impl FilePin {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AppBuild {
     desktop: FilePin,
     backend: FilePin,
@@ -162,12 +166,86 @@ impl AppBuild {
 /// Kernel identities of the exact running App, backend and caller in this boot.
 #[derive(Clone)]
 pub(super) struct AppProof {
+    host: AppHostProcessProof,
+    origin: Option<Process>,
+}
+
+/// Kernel evidence frozen into the approved host origin.
+///
+/// The App and backend must be live when the host admits the effect. An MCP bridge child can be
+/// rediscovered within that same App instance without changing the frozen origin.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AppHostProcessProof {
     build: AppBuild,
     app: Process,
     backend: Process,
-    origin: Option<Process>,
     boot: String,
+    pid_namespace: PathBuf,
     instance: String,
+}
+
+impl std::fmt::Debug for AppHostProcessProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppHostProcessProof")
+    }
+}
+
+impl AppHostProcessProof {
+    fn new(build: AppBuild, app: Process, backend: Process) -> Result<Self, Error> {
+        let boot = linux::boot_id()?;
+        let instance = instance_digest(&build.desktop.path, app, backend, &boot);
+        Ok(Self {
+            build,
+            app,
+            backend,
+            boot,
+            pid_namespace: pid_namespace()?,
+            instance,
+        })
+    }
+
+    pub(super) fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    pub(super) fn recheck(&self, expected_instance: &str) -> Result<(), Error> {
+        if self.instance != expected_instance
+            || instance_digest(&self.build.desktop.path, self.app, self.backend, &self.boot)
+                != expected_instance
+            || linux::boot_id()? != self.boot
+            || pid_namespace()? != self.pid_namespace
+            || self.backend.parent != self.app.pid
+        {
+            return Err(unverified());
+        }
+        self.build.desktop.recheck_process(self.app)?;
+        self.build.backend.recheck_process(self.backend)?;
+        self.build.resources.recheck_path()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_for_backend(backend: Process) -> Result<Self, Error> {
+        let app = linux::process(backend.parent)?;
+        let build = fixture_build(app, backend)?;
+        Self::new(build, app, backend)
+    }
+}
+
+fn instance_digest(executable: &Path, app: Process, backend: Process, boot: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"threadlane:antigravity-desktop:2.35.2\0");
+    hash.update(boot.as_bytes());
+    for process in [app, backend] {
+        hash.update(process.pid.to_be_bytes());
+        hash.update(process.start_ticks.to_be_bytes());
+    }
+    hash.update(executable.as_os_str().as_encoded_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+fn pid_namespace() -> Result<PathBuf, Error> {
+    fs::read_link("/proc/self/ns/pid").map_err(unverified_io)
 }
 
 impl AppProof {
@@ -192,40 +270,26 @@ impl AppProof {
         backend: Process,
         origin: Option<Process>,
     ) -> Result<Self, Error> {
-        let boot = linux::boot_id()?;
-        let mut hash = Sha256::new();
-        hash.update(b"threadlane:antigravity-desktop:2.35.2\0");
-        hash.update(boot.as_bytes());
-        for process in [app, backend] {
-            hash.update(process.pid.to_be_bytes());
-            hash.update(process.start_ticks.to_be_bytes());
-        }
-        hash.update(build.desktop.path.as_os_str().as_encoded_bytes());
         let proof = Self {
-            build,
-            app,
-            backend,
+            host: AppHostProcessProof::new(build, app, backend)?,
             origin,
-            boot,
-            instance: format!("{:x}", hash.finalize()),
         };
         proof.recheck()?;
         Ok(proof)
     }
 
     pub(super) fn instance(&self) -> &str {
-        &self.instance
+        self.host_process_proof().instance()
+    }
+
+    pub(super) fn host_process_proof(&self) -> &AppHostProcessProof {
+        &self.host
     }
 
     pub(super) fn recheck(&self) -> Result<(), Error> {
-        if linux::boot_id()? != self.boot || self.backend.parent != self.app.pid {
-            return Err(unverified());
-        }
-        self.build.desktop.recheck_process(self.app)?;
-        self.build.backend.recheck_process(self.backend)?;
-        self.build.resources.recheck_path()?;
+        self.host.recheck(self.instance())?;
         if let Some(origin) = self.origin {
-            if origin.parent != self.backend.pid || linux::process(origin.pid)? != origin {
+            if origin.parent != self.host.backend.pid || linux::process(origin.pid)? != origin {
                 return Err(unverified());
             }
         }
@@ -234,22 +298,27 @@ impl AppProof {
 
     #[cfg(test)]
     pub(super) fn fixture_for_mcp_child(child: Process) -> Result<Self, Error> {
-        fn process_file(process: Process) -> Result<FilePin, Error> {
-            let path = linux::executable(process.pid)?;
-            let identity = fs::metadata(&path).map_err(unverified_io)?.into();
-            Ok(FilePin { path, identity })
-        }
-
         let backend = linux::process(child.parent)?;
         let app = linux::process(backend.parent)?;
-        let desktop = process_file(app)?;
-        let build = AppBuild {
-            resources: desktop.clone(),
-            desktop,
-            backend: process_file(backend)?,
-        };
+        let build = fixture_build(app, backend)?;
         Self::new(build, app, backend, Some(child))
     }
+}
+
+#[cfg(test)]
+fn fixture_build(app: Process, backend: Process) -> Result<AppBuild, Error> {
+    fn process_file(process: Process) -> Result<FilePin, Error> {
+        let path = linux::executable(process.pid)?;
+        let identity = fs::metadata(&path).map_err(unverified_io)?.into();
+        Ok(FilePin { path, identity })
+    }
+
+    let desktop = process_file(app)?;
+    Ok(AppBuild {
+        resources: desktop.clone(),
+        desktop,
+        backend: process_file(backend)?,
+    })
 }
 
 #[derive(Clone)]
@@ -301,4 +370,35 @@ pub(super) fn unverified() -> Error {
 
 fn unverified_io(_: io::Error) -> Error {
     unverified()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_host_process_proof_refuses_a_dead_or_different_backend() {
+        let mut backend = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let proof = AppHostProcessProof::fixture_for_backend(linux::process(backend.id()).unwrap())
+            .unwrap();
+        let trusted: AppHostProcessProof =
+            serde_json::from_slice(&serde_json::to_vec(&proof).unwrap()).unwrap();
+        assert_eq!(trusted, proof);
+        trusted.recheck(proof.instance()).unwrap();
+        assert!(trusted.recheck(&"a".repeat(64)).is_err());
+
+        let mut stale = trusted.clone();
+        stale.backend.start_ticks += 1;
+        assert!(stale.recheck(proof.instance()).is_err());
+        let mut foreign = trusted.clone();
+        foreign.pid_namespace = PathBuf::from("pid:[0]");
+        assert!(foreign.recheck(proof.instance()).is_err());
+
+        backend.kill().unwrap();
+        backend.wait().unwrap();
+        assert!(trusted.recheck(proof.instance()).is_err());
+    }
 }
