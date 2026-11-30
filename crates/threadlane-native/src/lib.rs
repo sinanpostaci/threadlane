@@ -23,6 +23,9 @@
 //! - **Honest verification gates**: Live two-chat and busy-turn routing report
 //!   [`NativeVerificationStatus::NeedsVerification`] until an authorized live host experiment.
 
+#[cfg(target_os = "linux")]
+/// Explicit local Antigravity Desktop Worker pilot.
+pub mod antigravity_worker;
 /// Sealed approved-task MCP bridge parameters, response envelopes, and host/authority helpers.
 pub mod approved_mcp;
 mod auto_pair;
@@ -75,6 +78,8 @@ pub mod execution_gateway;
 /// Operator-attested external resolution receipts (`external_resolution_receipts_v1`) over the
 /// existing Coworker workflow ledger.
 pub mod external_resolution;
+#[cfg(target_os = "linux")]
+mod external_worker;
 /// Path validation, private `0700`/`0600` persistence, cross-process locking, and sanitization.
 pub mod fs_safety;
 /// Validated operator launcher policy, CLI flags, and initial fresh-only host auto-start coordinator.

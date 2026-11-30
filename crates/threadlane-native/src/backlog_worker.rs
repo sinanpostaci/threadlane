@@ -373,6 +373,10 @@ impl WorkerBacklogError {
                 "host_not_ready",
                 "The approved host session is not ready for this Worker backlog operation.",
             ),
+            "external_identity_unavailable" => Self::new(
+                "external_identity_unavailable",
+                "The verified external conversation identity changed.",
+            ),
             "scope_mismatch" => Self::new(
                 "scope_mismatch",
                 "The stored approval, task, item, or host state does not match the enrolled chat scope.",

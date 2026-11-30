@@ -10,6 +10,10 @@ name = "threadlane-native-mcp"
 path = "src/bin/threadlane-native-mcp.rs"
 
 [[bin]]
+name = "threadlane-antigravity-worker"
+path = "src/bin/threadlane-antigravity-worker.rs"
+
+[[bin]]
 name = "threadlane-opencode-worker"
 path = "src/bin/threadlane-opencode-worker.rs"
 

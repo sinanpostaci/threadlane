@@ -222,10 +222,43 @@ impl ExternalDispatchAdmission {
         approval_id: &str,
         task_id: &str,
     ) -> Self {
+        Self::for_verified_scope(
+            plans_dir,
+            scope.binding_id(),
+            scope.authority_owner(),
+            approval_id,
+            task_id,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_antigravity(
+        plans_dir: &Path,
+        scope: &threadlane::external_clients::VerifiedAntigravityScope,
+        approval_id: &str,
+        task_id: &str,
+    ) -> Self {
+        Self::for_verified_scope(
+            plans_dir,
+            scope.binding_id(),
+            scope.authority_owner(),
+            approval_id,
+            task_id,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn for_verified_scope(
+        plans_dir: &Path,
+        binding_id: &str,
+        owner: &str,
+        approval_id: &str,
+        task_id: &str,
+    ) -> Self {
         Self {
             plans_dir: plans_dir.to_owned(),
-            binding_id: scope.binding_id().to_owned(),
-            owner: scope.authority_owner().to_owned(),
+            binding_id: binding_id.to_owned(),
+            owner: owner.to_owned(),
             approval_id: approval_id.to_owned(),
             task_id: task_id.to_owned(),
         }
