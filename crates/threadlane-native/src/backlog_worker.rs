@@ -1406,6 +1406,7 @@ impl WorkerBacklogService {
             .map_err(|error| match error.code {
                 "worker_backlog_unavailable"
                 | "supervisor_unavailable"
+                | "external_effect_outcome_unknown"
                 | "corrupt_state"
                 | "security_violation" => error,
                 _ => WorkerBacklogError::new(
@@ -2277,6 +2278,29 @@ impl WorkerBacklogService {
         request: OperatorWorkerBacklogRequest,
         deadline: Option<Instant>,
     ) -> Result<OperatorWorkerBacklogResponse, WorkerBacklogError> {
+        use threadlane_core::client_conversations::is_antigravity_execution_owner;
+        let antigravity_mutation = match &request {
+            OperatorWorkerBacklogRequest::Reserve { thread_uuid, .. }
+            | OperatorWorkerBacklogRequest::AttachDispatchReceipt { thread_uuid, .. }
+            | OperatorWorkerBacklogRequest::RecordOutcome { thread_uuid, .. }
+            | OperatorWorkerBacklogRequest::Complete { thread_uuid, .. }
+            | OperatorWorkerBacklogRequest::RejectAcceptance { thread_uuid, .. } => {
+                is_antigravity_execution_owner(thread_uuid)
+            }
+            _ => false,
+        };
+        let map_error = |error: threadlane::Error| {
+            if antigravity_mutation
+                && matches!(
+                    &error,
+                    threadlane::Error::Transport(_) | threadlane::Error::Json(_)
+                )
+            {
+                WorkerBacklogError::from_code("external_effect_outcome_unknown")
+            } else {
+                WorkerBacklogError::from_runtime_error(&error)
+            }
+        };
         let fut = self.supervisor.worker_backlog_operator_attested(&request);
         match deadline {
             Some(deadline) => {
@@ -2287,18 +2311,17 @@ impl WorkerBacklogService {
                     ));
                 };
                 match tokio::time::timeout(remaining, fut).await {
-                    Ok(result) => result.map_err(|error| {
-                        WorkerBacklogError::from_runtime_error(&error)
-                    }),
+                    Ok(result) => result.map_err(map_error),
+                    Err(_) if antigravity_mutation => {
+                        Err(WorkerBacklogError::from_code("external_effect_outcome_unknown"))
+                    }
                     Err(_) => Err(WorkerBacklogError::new(
                         "host_not_ready",
                         "The approved host startup deadline expired before the Worker backlog operation.",
                     )),
                 }
             }
-            None => fut
-                .await
-                .map_err(|error| WorkerBacklogError::from_runtime_error(&error)),
+            None => fut.await.map_err(map_error),
         }
     }
 

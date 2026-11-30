@@ -816,7 +816,7 @@ struct PreparedFreshLaunchPermit {
     args: Vec<OsString>,
     effect: Option<threadlane_host::ApprovedHostEffectGuard>,
     #[cfg(target_os = "linux")]
-    antigravity_origin: Option<threadlane::external_clients::AntigravityHostEffectScope>,
+    antigravity_origin: Option<Box<threadlane::external_clients::AntigravityHostEffectScope>>,
 }
 
 #[derive(Debug)]
@@ -1177,7 +1177,7 @@ async fn persist_pending_launch_intent_within_deadline(
                     HostLaunchIntent::new_pending(&rec, permit.executable.clone(), now_ms);
                 #[cfg(target_os = "linux")]
                 {
-                    intent.antigravity_origin = permit.antigravity_origin.clone();
+                    intent.antigravity_origin = permit.antigravity_origin.as_deref().cloned();
                 }
                 write_host_launch_intent(&roots, &rec, &intent)?;
 
@@ -2583,7 +2583,8 @@ where
                                 .and_then(
                                     threadlane_host::ApprovedHostEffectFence::antigravity_origin,
                                 )
-                                .cloned();
+                                .cloned()
+                                .map(Box::new);
                         }
                         // 3. Persist the durable `Pending` launch intent off-thread bounded by
                         //    `startup_deadline` with zero process-spawn capability in the
