@@ -207,7 +207,9 @@ impl ApprovedHostEffectFence {
         F: Fn() -> Result<G, HostError> + Send + Sync + 'static,
     {
         Self(Arc::new(move || {
-            acquire().map(|guard| Box::new(guard) as Box<dyn Send>)
+            acquire().map(|guard| ApprovedHostEffectGuard {
+                _guard: Box::new(guard),
+            })
         }))
     }
 

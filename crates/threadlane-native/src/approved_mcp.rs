@@ -474,7 +474,12 @@ pub fn map_authority_error_to_mcp(err: &AuthorityError) -> (&'static str, &'stat
 pub fn map_host_error_to_mcp(err: &HostError) -> (&'static str, &'static str) {
     match err {
         HostError::Validation { field, .. } => {
-            if field == "cursor" || field == "after_seq" {
+            if field == "external_identity" {
+                (
+                    "external_identity_unavailable",
+                    "The verified external conversation identity changed.",
+                )
+            } else if field == "cursor" || field == "after_seq" {
                 ("invalid_cursor", INVALID_CURSOR_MESSAGE)
             } else if field == "limit" {
                 (
