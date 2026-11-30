@@ -17,6 +17,7 @@ use threadlane::external_clients::{
     AntigravityAdapter, AntigravityScope, OpenCodeAdapter, OpenCodeScope, VerifiedAntigravityScope,
     VerifiedOpenCodeScope,
 };
+use threadlane::mcp::NATIVE_CHAT_PROJECT_POLICY;
 use threadlane_authority::{
     ApprovalRecord, AuthorityStore, OperatorApprovalIntentV2, OperatorApprovalPreview,
 };
@@ -836,8 +837,12 @@ impl WorkerMcp {
 #[tool_handler(router = self.tools)]
 impl ServerHandler for WorkerMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(self.adapter.instructions())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+            format!(
+                "{}\n\n{NATIVE_CHAT_PROJECT_POLICY}",
+                self.adapter.instructions()
+            ),
+        )
     }
 }
 

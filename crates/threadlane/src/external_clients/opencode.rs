@@ -22,6 +22,7 @@ use super::linux::Process;
 use super::{canonical_absolute, canonical_project, linux, OpenCodeBindingRequest, OpenCodeScope};
 use crate::client::SupervisorClient;
 use crate::error::Error;
+use crate::mcp::NATIVE_CHAT_PROJECT_POLICY;
 
 const OPENCODE_VERSION: &str = "2.4.2";
 const OPENCODE_SESSION_META: &str = "ai.opencode/sessionID";
@@ -441,7 +442,9 @@ impl OpenCodeMcp {
 impl ServerHandler for OpenCodeMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("Read-only prototype for explicitly enrolled local OpenCode sessions. The parent server must supply session identity on every tool call.")
+            .with_instructions(format!(
+                "Read-only prototype for explicitly enrolled local OpenCode sessions. The parent server must supply session identity on every tool call.\n\n{NATIVE_CHAT_PROJECT_POLICY}"
+            ))
     }
 }
 

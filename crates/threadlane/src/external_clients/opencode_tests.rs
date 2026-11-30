@@ -118,7 +118,10 @@ async fn opencode_stdio_reads_each_call_scope_from_verified_parent_and_metadata(
                    "clientInfo": {"name": "local-fixture", "version": "1"}}
     });
     write_frame(&mut writer, initialize).await;
-    response(&mut reader).await;
+    let initialized = response(&mut reader).await;
+    assert!(initialized["result"]["instructions"]
+        .as_str()
+        .is_some_and(|instructions| instructions.ends_with(NATIVE_CHAT_PROJECT_POLICY)));
     write_frame(
         &mut writer,
         json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),

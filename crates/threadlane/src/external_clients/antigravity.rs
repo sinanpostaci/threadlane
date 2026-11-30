@@ -25,6 +25,7 @@ use super::{
 };
 use crate::client::SupervisorClient;
 use crate::error::Error;
+use crate::mcp::NATIVE_CHAT_PROJECT_POLICY;
 
 const ANTIGRAVITY_INPUT_LIMIT: usize = 256 * 1024;
 const CONVERSATION_META: &str = "antigravity.google/root_conversation_id";
@@ -566,7 +567,9 @@ impl AntigravityMcp {
 impl ServerHandler for AntigravityMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("Read-only tools for explicitly enrolled Antigravity Desktop conversations. The App must supply original conversation metadata on each tool call.")
+            .with_instructions(format!(
+                "Read-only tools for explicitly enrolled Antigravity Desktop conversations. The App must supply original conversation metadata on each tool call.\n\n{NATIVE_CHAT_PROJECT_POLICY}"
+            ))
     }
 }
 
@@ -673,7 +676,11 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(read_frame(&mut read).await["id"], 1);
+        let initialized = read_frame(&mut read).await;
+        assert_eq!(initialized["id"], 1);
+        assert!(initialized["result"]["instructions"]
+            .as_str()
+            .is_some_and(|instructions| instructions.ends_with(NATIVE_CHAT_PROJECT_POLICY)));
         send_frame(
             &mut write,
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),

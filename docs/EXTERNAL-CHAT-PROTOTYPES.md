@@ -3,6 +3,8 @@
 Available through `threadlane external-client` on Linux. These adapters are
 opt-in. For the normal Codex workflow, see the
 [Codex conversation contract](MINIMAL-CHAT-MVP.md).
+Use the same [native project and chat selection rules](NATIVE-OPERATOR.md#setup-and-planning)
+in all three clients.
 
 | Surface | Available in the prototype | Qualification still required |
 | --- | --- | --- |

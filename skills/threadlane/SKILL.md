@@ -26,6 +26,14 @@ protocol IDs; do not add locale configuration.
 
 ## Connect and recover context
 
+In Codex, OpenCode Desktop, and Antigravity Desktop, use the existing native
+project verified for the canonical repository. Continue in the original chat.
+If the human requests a separate chat, open it in that project and verify the
+new chat's own Threadlane binding before scoped work. If no unique verified
+project matches, ask the human to select an existing project. Create a new
+project only on explicit request. Never use a transient Worker checkout to
+create or select a visible project. Keep Worker worktree isolation.
+
 On first use, call `connect_current_chat` with `{}` once, then `operating_guide` with
 `{}`. Use only the tools actually exposed by this connection. If connection
 fails, explain the returned error; do not guess identities, create another

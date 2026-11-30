@@ -54,6 +54,14 @@ For work started under an older guide with no origin receipt, do not mint a new 
 
 ## Setup and planning
 
+Use the existing native project verified for the canonical repository in Codex,
+OpenCode Desktop, or Antigravity Desktop. Continue in the original chat. If the
+human requests a separate chat, open it in that project and verify its own
+Threadlane binding before scoped work. Ask the human to select an existing
+project when there is no unique verified match. Create a new project only on
+explicit request. Keep isolated Worker worktrees out of native project selection
+and creation.
+
 For ordinary new work, shorten Coworker preparation to targeted current reads
 (standalone fixture edits are not product-source edits requiring broad Threadlane
 docs), the per-chat backlog, one published exact task plan, and real recorded
