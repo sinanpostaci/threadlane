@@ -815,6 +815,8 @@ struct PreparedFreshLaunchPermit {
     executable: PathBuf,
     args: Vec<OsString>,
     effect: Option<threadlane_host::ApprovedHostEffectGuard>,
+    #[cfg(target_os = "linux")]
+    antigravity_origin: Option<threadlane::external_clients::AntigravityHostEffectScope>,
 }
 
 #[derive(Debug)]
@@ -992,6 +994,8 @@ impl ApprovedHostLauncher {
                 executable,
                 args,
                 effect: None,
+                #[cfg(target_os = "linux")]
+                antigravity_origin: None,
             },
         ))
     }
@@ -1171,6 +1175,10 @@ async fn persist_pending_launch_intent_within_deadline(
                 let now_ms = current_epoch_ms();
                 let mut intent =
                     HostLaunchIntent::new_pending(&rec, permit.executable.clone(), now_ms);
+                #[cfg(target_os = "linux")]
+                {
+                    intent.antigravity_origin = permit.antigravity_origin.clone();
+                }
                 write_host_launch_intent(&roots, &rec, &intent)?;
 
                 if aborted.load(Ordering::SeqCst) || Instant::now() >= startup_deadline {
@@ -2562,13 +2570,21 @@ where
                             append_native_notice_args(&mut permit.args, notice);
                         }
 
-                        permit.effect = external_admission
-                            .and_then(
-                                crate::dispatch_guard::ExternalDispatchAdmission::effect_fence,
-                            )
+                        let fence = external_admission.and_then(
+                            crate::dispatch_guard::ExternalDispatchAdmission::effect_fence,
+                        );
+                        permit.effect = fence
                             .map(threadlane_host::ApprovedHostEffectFence::acquire)
                             .transpose()
                             .map_err(|err| format_start_host_error(&trusted_binding_id, &err))?;
+                        #[cfg(target_os = "linux")]
+                        {
+                            permit.antigravity_origin = fence
+                                .and_then(
+                                    threadlane_host::ApprovedHostEffectFence::antigravity_origin,
+                                )
+                                .cloned();
+                        }
                         // 3. Persist the durable `Pending` launch intent off-thread bounded by
                         //    `startup_deadline` with zero process-spawn capability in the
                         //    background task, then revalidate deadline and enrollment on the live

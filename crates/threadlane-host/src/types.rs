@@ -1498,6 +1498,10 @@ pub struct HostLaunchIntent {
     pub plan_revision: u64,
     /// Canonical absolute `threadlane-host` executable path used for this launch attempt.
     pub executable_path: PathBuf,
+    /// Exact Antigravity origin frozen by the admitted launch, if this is an App host.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_origin: Option<threadlane::external_clients::AntigravityHostEffectScope>,
     /// Current launch intent lifecycle status.
     pub status: HostLaunchIntentStatus,
     /// Optional OS process ID of the spawned `threadlane-host` child once `spawn()` returns.
@@ -1524,6 +1528,8 @@ impl HostLaunchIntent {
             plan_id: record.plan_id.clone(),
             plan_revision: record.plan_revision,
             executable_path,
+            #[cfg(target_os = "linux")]
+            antigravity_origin: None,
             status: HostLaunchIntentStatus::Pending,
             spawn_pid: None,
             last_error: None,

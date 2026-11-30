@@ -161,6 +161,8 @@ struct SharedState {
     stopping: AtomicBool,
     stop_tx: watch::Sender<bool>,
     host_control: Option<HostControlConfig>,
+    #[cfg(target_os = "linux")]
+    antigravity_host_origin: Option<crate::external_clients::AntigravityHostEffectScope>,
     fatal_error: std::sync::Mutex<Option<ApiError>>,
     fatal_tx: watch::Sender<Option<ApiError>>,
     token: SecretToken,
@@ -778,7 +780,13 @@ impl Supervisor {
     ///
     /// Host session control is disabled by default on supervisors started via [`Supervisor::start`].
     pub async fn start(config: SupervisorConfig) -> Result<SupervisorHandle, Error> {
-        Self::start_inner(config, None).await
+        Self::start_inner(
+            config,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
     }
 
     /// Starts the supervisor on `127.0.0.1:0` with owner-scoped [`HostControlConfig`] installed.
@@ -787,12 +795,40 @@ impl Supervisor {
         control: HostControlConfig,
     ) -> Result<SupervisorHandle, Error> {
         validate_host_control_config(&control)?;
-        Self::start_inner(config, Some(control)).await
+        if threadlane_core::client_conversations::is_antigravity_execution_owner(
+            &control.thread_uuid,
+        ) {
+            return Err(Error::InvalidConfig(
+                "Antigravity host requires its frozen launch origin".into(),
+            ));
+        }
+        Self::start_inner(
+            config,
+            Some(control),
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
+    }
+
+    /// Starts an Antigravity approved host against its independently rechecked, frozen launch origin.
+    #[cfg(target_os = "linux")]
+    pub async fn start_with_antigravity_host_control(
+        config: SupervisorConfig,
+        control: HostControlConfig,
+        origin: crate::external_clients::AntigravityHostEffectScope,
+    ) -> Result<SupervisorHandle, Error> {
+        validate_host_control_config(&control)?;
+        drop(origin.acquire(&control)?);
+        Self::start_inner(config, Some(control), Some(origin)).await
     }
 
     async fn start_inner(
         config: SupervisorConfig,
         host_control: Option<HostControlConfig>,
+        #[cfg(target_os = "linux")] antigravity_host_origin: Option<
+            crate::external_clients::AntigravityHostEffectScope,
+        >,
     ) -> Result<SupervisorHandle, Error> {
         config.validate()?;
         let validated_workers = match &config.workers {
@@ -841,6 +877,8 @@ impl Supervisor {
             stopping: AtomicBool::new(false),
             stop_tx,
             host_control,
+            #[cfg(target_os = "linux")]
+            antigravity_host_origin,
             fatal_error: std::sync::Mutex::new(None),
             fatal_tx,
             token,
@@ -1458,11 +1496,11 @@ fn lock_antigravity_host_effect(
     ) {
         return Err(refusal());
     }
-    scope
-        .ok_or_else(refusal)?
-        .acquire(owner)
-        .map(Some)
-        .map_err(|_| refusal())
+    let frozen = state.antigravity_host_origin.as_ref().ok_or_else(refusal)?;
+    if scope != Some(frozen) {
+        return Err(refusal());
+    }
+    frozen.acquire(owner).map(Some).map_err(|_| refusal())
 }
 
 async fn execute_scoped_command(

@@ -281,7 +281,12 @@ impl VerifiedAntigravityScope {
 
     /// Produces the trusted origin claim for the separate approved host request.
     pub fn host_effect_scope(&self) -> super::AntigravityHostEffectScope {
-        super::AntigravityHostEffectScope::new(&self.generation, &self.key, &self.binding_id)
+        super::AntigravityHostEffectScope::new(
+            self.source.proof.host_process_proof(),
+            &self.generation,
+            &self.key,
+            &self.binding_id,
+        )
     }
 
     /// Reserved internal UUID used by the existing approval and Worker receipt envelopes.

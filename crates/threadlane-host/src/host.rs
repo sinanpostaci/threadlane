@@ -27,6 +27,39 @@ use crate::types::{
     HOST_MANIFEST_FILENAME, RUNTIME_STATE_SUBDIR, WORK_AREA_SUBDIR,
 };
 
+#[cfg(target_os = "linux")]
+fn load_frozen_antigravity_origin(
+    sessions_root: &Path,
+    record: &ApprovalRecord,
+) -> Result<Option<threadlane::external_clients::AntigravityHostEffectScope>, HostError> {
+    use threadlane_core::client_conversations::is_antigravity_execution_owner;
+
+    if !is_antigravity_execution_owner(&record.thread_uuid) {
+        return Ok(None);
+    }
+    let origin = crate::storage::read_host_launch_intent_optional(sessions_root, record)?
+        .and_then(|intent| intent.antigravity_origin)
+        .ok_or_else(|| {
+            HostError::validation(
+                "external_identity",
+                "Antigravity host requires its guarded launch origin",
+            )
+        })?;
+    origin
+        .verify_approved_origin(
+            &record.binding_id,
+            &record.thread_uuid,
+            &record.repository_path,
+        )
+        .map_err(|_| {
+            HostError::validation(
+                "external_identity",
+                "Antigravity launch origin is no longer verified",
+            )
+        })?;
+    Ok(Some(origin))
+}
+
 /// Default supervisor tick interval (`50ms`) used by [`ApprovedHostConfig`].
 pub const DEFAULT_HOST_TICK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -273,6 +306,8 @@ impl ApprovedHost {
             ],
         )?;
 
+        #[cfg(target_os = "linux")]
+        let antigravity_origin = load_frozen_antigravity_origin(&canonical_sessions_root, &record)?;
         let session_dir = prepare_session_dir(&canonical_sessions_root, &record.approval_id)?;
         let host_lock = HostSessionLock::acquire(&session_dir, &record.approval_id)?;
 
@@ -344,6 +379,8 @@ impl ApprovedHost {
             validated_notifications.as_ref(),
             &notify_summary,
             &mut known_session_binding_id,
+            #[cfg(target_os = "linux")]
+            antigravity_origin,
         )
         .await;
 
@@ -458,6 +495,8 @@ impl ApprovedHost {
             ],
         )?;
 
+        #[cfg(target_os = "linux")]
+        let antigravity_origin = load_frozen_antigravity_origin(&canonical_sessions_root, &record)?;
         let candidate_session_dir = canonical_sessions_root.join(&record.approval_id);
         if std::fs::symlink_metadata(&candidate_session_dir).is_err() {
             return Err(HostError::RestartNotAllowed {
@@ -559,6 +598,8 @@ impl ApprovedHost {
             validated_notifications.as_ref(),
             &notify_summary,
             &mut known_session_binding_id,
+            #[cfg(target_os = "linux")]
+            antigravity_origin,
         )
         .await;
 
@@ -614,6 +655,9 @@ impl ApprovedHost {
         notifications: Option<&ApprovedHostNotificationConfig>,
         notify_summary: &HostNotificationSummary,
         known_session_binding_id: &mut Option<String>,
+        #[cfg(target_os = "linux")] antigravity_origin: Option<
+            threadlane::external_clients::AntigravityHostEffectScope,
+        >,
     ) -> Result<
         (
             SupervisorHandle,
@@ -788,6 +832,15 @@ impl ApprovedHost {
             session_binding_id: session_binding.binding_id.clone(),
             instance_id: instance_id.to_string(),
         };
+        #[cfg(target_os = "linux")]
+        let final_handle = match antigravity_origin {
+            Some(origin) => {
+                Supervisor::start_with_antigravity_host_control(final_config, host_control, origin)
+                    .await?
+            }
+            None => Supervisor::start_with_host_control(final_config, host_control).await?,
+        };
+        #[cfg(not(target_os = "linux"))]
         let final_handle = Supervisor::start_with_host_control(final_config, host_control).await?;
 
         // Verify actual authenticated supervisor readiness before writing READY manifest.

@@ -231,6 +231,14 @@ impl ApprovedHostEffectFence {
         self
     }
 
+    /// Returns the verified origin for the private guarded launch intent.
+    #[cfg(target_os = "linux")]
+    pub fn antigravity_origin(
+        &self,
+    ) -> Option<&threadlane::external_clients::AntigravityHostEffectScope> {
+        self.antigravity_scope.as_ref()
+    }
+
     /// Acquires authorization and holds the returned guard for the effect window.
     pub fn acquire(&self) -> Result<ApprovedHostEffectGuard, HostError> {
         (self.acquire)()

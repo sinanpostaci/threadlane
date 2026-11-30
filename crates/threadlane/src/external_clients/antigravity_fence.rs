@@ -11,7 +11,7 @@ use threadlane_core::client_conversations::{
     valid_antigravity_conversation, AntigravityConversationKey,
 };
 
-use super::antigravity_identity::unverified;
+use super::antigravity_identity::{unverified, AppHostProcessProof, ProjectPin};
 use crate::descriptor::{validate_lazy_state_dir, DATABASE_FILENAME};
 use crate::error::Error;
 
@@ -111,7 +111,7 @@ pub(crate) async fn drain_scope_for_revocation(file: File) -> Result<Antigravity
     .map_err(|_| scope_unavailable())?
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StateGeneration {
     directory: PathBuf,
@@ -143,9 +143,10 @@ impl StateGeneration {
 ///
 /// The host treats the wire value as a claim and independently rechecks the exact
 /// frozen owner, backing store, enrollment and revocation in its mutation turn.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AntigravityHostEffectScope {
+    app: AppHostProcessProof,
     generation: StateGeneration,
     key: AntigravityConversationKey,
     binding_id: String,
@@ -159,11 +160,13 @@ impl std::fmt::Debug for AntigravityHostEffectScope {
 
 impl AntigravityHostEffectScope {
     pub(super) fn new(
+        app: &AppHostProcessProof,
         generation: &StateGeneration,
         key: &AntigravityConversationKey,
         binding_id: &str,
     ) -> Self {
         Self {
+            app: app.clone(),
             generation: generation.clone(),
             key: key.clone(),
             binding_id: binding_id.to_owned(),
@@ -171,34 +174,78 @@ impl AntigravityHostEffectScope {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_key(
+        project: &Path,
+        backend_pid: u32,
+        conversation_id: &str,
+    ) -> AntigravityConversationKey {
+        let backend = super::linux::process(backend_pid).unwrap();
+        let app = AppHostProcessProof::fixture_for_backend(backend).unwrap();
+        let project = ProjectPin::new(project).unwrap();
+        AntigravityConversationKey {
+            instance: app.instance().to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            project: project.canonical().to_owned(),
+            project_fingerprint: project.fingerprint(),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn fixture(
         state_dir: &Path,
+        backend_pid: u32,
         key: &AntigravityConversationKey,
         binding_id: &str,
     ) -> Self {
+        let backend = super::linux::process(backend_pid).unwrap();
+        let app = AppHostProcessProof::fixture_for_backend(backend).unwrap();
         Self::new(
+            &app,
             &StateGeneration::capture(state_dir).unwrap(),
             key,
             binding_id,
         )
     }
 
+    /// Validates the launch-frozen App origin against the exact persisted approval.
+    pub fn verify_approved_origin(
+        &self,
+        binding_id: &str,
+        owner: &str,
+        project: &Path,
+    ) -> Result<(), Error> {
+        if project != Path::new(&self.key.project) {
+            return Err(unverified());
+        }
+        self.acquire_for(binding_id, owner).map(drop)
+    }
+
     pub(crate) fn acquire(
         &self,
         owner: &crate::protocol::HostControlConfig,
     ) -> Result<AntigravityScopeFence, Error> {
+        self.acquire_for(&owner.control_binding_id, &owner.thread_uuid)
+    }
+
+    fn acquire_for(&self, binding_id: &str, owner: &str) -> Result<AntigravityScopeFence, Error> {
         use threadlane_core::client_conversations::{
             antigravity_execution_owner, verify_antigravity_binding_readonly,
         };
 
-        if owner.control_binding_id != self.binding_id
-            || antigravity_execution_owner(&self.binding_id).map_err(|_| unverified())?
-                != owner.thread_uuid
+        if binding_id != self.binding_id
+            || antigravity_execution_owner(&self.binding_id).map_err(|_| unverified())? != owner
         {
             return Err(unverified());
         }
         self.generation.recheck()?;
         let fence = ScopeFencePath::new(&self.generation.directory, &self.key)?.lock_live()?;
+        self.app.recheck(&self.key.instance)?;
+        let project = ProjectPin::new(Path::new(&self.key.project))?;
+        if project.canonical() != self.key.project
+            || project.fingerprint() != self.key.project_fingerprint
+        {
+            return Err(unverified());
+        }
         let database = self.generation.directory.join(DATABASE_FILENAME);
         if !verify_antigravity_binding_readonly(&database, &self.key, &self.binding_id)
             .map_err(|_| unverified())?
@@ -206,6 +253,8 @@ impl AntigravityHostEffectScope {
             return Err(unverified());
         }
         self.generation.recheck()?;
+        project.recheck()?;
+        self.app.recheck(&self.key.instance)?;
         Ok(fence)
     }
 }

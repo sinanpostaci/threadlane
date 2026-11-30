@@ -2,8 +2,7 @@ use std::future::{poll_fn, Future};
 use std::task::Poll;
 
 use threadlane_core::client_conversations::{
-    antigravity_execution_owner, AntigravityConversationKey, AntigravityHookEvent,
-    AntigravityObservation,
+    antigravity_execution_owner, AntigravityHookEvent, AntigravityObservation,
 };
 
 use super::*;
@@ -19,12 +18,15 @@ async fn delayed_approved_host_refuses_queued_effect_after_caller_drops_and_scop
     let control = Supervisor::start(SupervisorConfig::new(&control_dir))
         .await
         .unwrap();
-    let key = AntigravityConversationKey {
-        instance: "a".repeat(64),
-        conversation_id: "272dcfaa-f187-45b2-96b3-acde79efc9a3".to_owned(),
-        project: temp.path().to_str().unwrap().to_owned(),
-        project_fingerprint: "b".repeat(64),
-    };
+    let mut backend = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let key = AntigravityHostEffectScope::fixture_key(
+        temp.path(),
+        backend.id(),
+        "272dcfaa-f187-45b2-96b3-acde79efc9a3",
+    );
     let binding = {
         let mut access = control.shared.acquire_for_request().await.unwrap();
         let core = access.core_mut();
@@ -54,7 +56,8 @@ async fn delayed_approved_host_refuses_queued_effect_after_caller_drops_and_scop
             .unwrap()
     };
     bootstrap.shutdown().await;
-    let host = Supervisor::start_with_host_control(
+    let owner = AntigravityHostEffectScope::fixture(&control_dir, backend.id(), &key, &binding);
+    let host = Supervisor::start_with_antigravity_host_control(
         SupervisorConfig::new(&host_dir),
         HostControlConfig {
             approval_id: format!("apr_{}", "1".repeat(32)),
@@ -64,10 +67,10 @@ async fn delayed_approved_host_refuses_queued_effect_after_caller_drops_and_scop
             session_binding_id: session.binding_id.clone(),
             instance_id: format!("hst_{}", "3".repeat(32)),
         },
+        owner.clone(),
     )
     .await
     .unwrap();
-    let owner = AntigravityHostEffectScope::fixture(&control_dir, &key, &binding);
     let client = SupervisorClient::from_state_dir(&host_dir)
         .unwrap()
         .scoped(&session.binding_id)
@@ -82,6 +85,16 @@ async fn delayed_approved_host_refuses_queued_effect_after_caller_drops_and_scop
         .pull_events_bounded(None, Some(1), 8192)
         .await
         .expect("valid exact origin can reach the approved host mutation turn");
+
+    let mut different_store = serde_json::to_value(&owner).unwrap();
+    different_store["generation"]["directory"] = serde_json::json!(host_dir);
+    let wrong_claim = serde_json::from_value(different_store).unwrap();
+    assert!(client
+        .clone()
+        .with_antigravity_scope(wrong_claim)
+        .pull_events_bounded(None, Some(1), 8192)
+        .await
+        .is_err());
 
     let mut host_turn = host.shared.acquire_for_request().await.unwrap();
     host_turn
@@ -151,4 +164,6 @@ async fn delayed_approved_host_refuses_queued_effect_after_caller_drops_and_scop
     );
     host.shutdown().await;
     control.shutdown().await;
+    backend.kill().unwrap();
+    backend.wait().unwrap();
 }
