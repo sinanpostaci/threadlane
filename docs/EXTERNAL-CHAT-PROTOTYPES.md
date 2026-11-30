@@ -9,7 +9,7 @@ in all three clients.
 | Surface | Available in the prototype | Qualification still required |
 | --- | --- | --- |
 | OpenCode 2.4.2 local server for Desktop | Explicit enrollment, read-only MCP, and an opt-in guarded Worker pilot with open-session pull and ACK. A synthetic project completed delivery with a real Codex CLI Worker. | Automatic window focus from the adapter and push to an idle, busy or closed original chat |
-| Antigravity App 2.35.2 on Linux | The native diagnostic matched the hook and MCP identities. The packaged verified hook recorded a real SessionStart. The opt-in product adapter offers verified enrollment, read-only backlog tools and a separate guarded Worker pilot. | Live product enrollment and Worker delivery, App/backend restart recovery, and native push or focus |
+| Antigravity App 2.35.2 on Linux | The original conversation enrolled, read its own status, ran one approved Worker and recorded one durable Done. A second chat reused the same native project and required its own enrollment. | App/backend restart recovery, fork, move, and automatic push or focus |
 | OpenCode TUI, Antigravity CLI and IDE | No external chat adapter | Separate client qualification |
 
 An OpenCode tool result contains the selected server instance, original session
@@ -429,6 +429,21 @@ Those tests use fixtures. Real client qualification is tracked independently:
   hook. An explicit-exec hook and the MCP child shared the same pinned App
   and language-server ancestry. A second chat in that project produced a
   different UUID, and the diagnostic refused an ambiguous no-argument
-  lookup. This qualifies the identity inputs used by the pilot. Live product
-  enrollment, guarded Worker dispatch, original-chat pull/ACK/Done and
-  observed App fork, move and restart remain separate gates.
+  lookup.
+- In the signed-in Linux Antigravity Desktop 2.35.2 with the packaged
+  Threadlane candidate at `eacd0e6`, one explicitly created synthetic Git
+  project hosted two distinct native chats. The first chat's read-only
+  status identified its enrolled UUID and binding. Through the separate
+  Worker tools it started one approved Codex CLI Worker and acknowledged
+  all twelve events, including completion. The independent check verified
+  that only `output/STATUS.txt` changed and that it contained exactly
+  `state=ready` followed by a newline. The same chat completed that
+  execution once, and displayed Done, the original item and revision 5.
+  The Worker launch pinned `gpt-6.2-sol` at `xhigh`. The stream did not
+  report runtime model or effort.
+- Opening the second conversation kept the same project selected and the
+  native project count stayed constant. Its new UUID could not take over
+  the first chat's enrollment. Selecting the original chat again showed
+  its completed item. The run exercised an operator-assisted flow in an
+  open App. Automatic push, automatic focus, and recovery across an App
+  or backend restart still need live qualification.

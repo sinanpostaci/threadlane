@@ -20,7 +20,7 @@ looks clean. Leave the native project configuration in place.
 When the paired checkout cannot provide a clean baseline, prepare a separate
 linked Git worktree in an authorized private scratch location from the verified
 project at the frozen approval commit. For example, run
-`git -C "$project_root" worktree add --detach "$source_worktree" "$base_commit"`
+`git -C "$project_root" -c core.hooksPath=/dev/null worktree add --detach "$source_worktree" "$base_commit"`
 with the verified canonical project path, a new absolute canonical scratch
 path, and the exact frozen commit. Keep the detached worktree clean through
 review, including ignored files. Pass its canonical path as `source_worktree`
