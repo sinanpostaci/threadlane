@@ -269,14 +269,14 @@ Nextest is used.
 
 The Linux worker cleanup gate and Linux root test jobs set
 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER` to
-`scripts/run-ci-rust-test.sh`. The runner calls
-`scripts/run-ci-with-private-proc.sh` for the `threadlane_workers`,
-`worker_and_git_foundation`, and `operations_integration` test binaries
-because they check worktree occupancy. The launcher uses noninteractive
-`sudo` to mount a private `/proc` in a new PID namespace and drops privileges
-before running the test executable. Fixture processes stay visible to these
-checks. The runner executes the other binaries directly so their tests can
-observe the normal runner process ancestry. Actual worktree cleanup requires
+`scripts/run-ci-rust-test.sh`. The runner selects the exact cases that require
+complete worktree occupancy evidence. For those cases,
+`scripts/run-ci-with-private-proc.sh` uses noninteractive `sudo` to mount a
+private `/proc` in a new PID namespace and drops privileges before running
+the test executable. Nextest selects the environment for each test. Serial
+Cargo test steps run two disjoint sets for any executable that contains
+worktree occupancy cases. Other tests run in the normal runner environment
+with their process ancestry intact. Actual worktree cleanup requires
 a complete view of the processes that can use the worktree.
 
 Each shard runs its partition with a 30-minute hard ceiling for compilation
