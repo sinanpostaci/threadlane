@@ -97,8 +97,9 @@ jobs:
           df -h .
 
       - name: Run root Rust workspace test shard
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/scripts/run-ci-rust-test.sh
         run: >-
-          bash scripts/run-ci-with-private-proc.sh
           python scripts/run-ci-check.py --timeout-seconds 1800 --
           cargo nextest run --workspace --locked --profile ci --partition hash:${{ matrix.shard }}/4
 

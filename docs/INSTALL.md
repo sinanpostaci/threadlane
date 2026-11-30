@@ -267,20 +267,23 @@ binary member, removes the archive, and appends only that binary directory to
 `GITHUB_PATH`. No floating third-party install action or source compilation of
 Nextest is used.
 
-The Linux worker cleanup gate and Linux root test jobs use
-`scripts/run-ci-with-private-proc.sh`. It uses noninteractive `sudo` to mount
-a private `/proc` in a new PID namespace, then drops privileges before running
-the test command as the original runner user. Fixture
-processes stay visible to occupancy checks. Unrelated runner processes with
-unreadable working directories stay outside the namespace. Use this launcher
-for disposable tests only. Actual worktree cleanup requires a complete view
-of the processes that can use the worktree.
+The Linux worker cleanup gate and Linux root test jobs set
+`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER` to
+`scripts/run-ci-rust-test.sh`. The runner calls
+`scripts/run-ci-with-private-proc.sh` for the `threadlane_workers`,
+`worker_and_git_foundation`, and `operations_integration` test binaries
+because they check worktree occupancy. The launcher uses noninteractive
+`sudo` to mount a private `/proc` in a new PID namespace and drops privileges
+before running the test executable. Fixture processes stay visible to these
+checks. The runner executes the other binaries directly so their tests can
+observe the normal runner process ancestry. Actual worktree cleanup requires
+a complete view of the processes that can use the worktree.
 
 Each shard runs its partition with a 30-minute hard ceiling for compilation
 and test execution. This example runs the first shard.
 
 ```sh
-bash scripts/run-ci-with-private-proc.sh \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/scripts/run-ci-rust-test.sh" \
   python3 scripts/run-ci-check.py --timeout-seconds 1800 -- \
   cargo nextest run --workspace --locked --profile ci --partition hash:1/4
 ```
@@ -330,7 +333,7 @@ worker cleanup regression gate before root Clippy and the offline CI-wrapper
 checks.
 
 ```sh
-bash scripts/run-ci-with-private-proc.sh \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/scripts/run-ci-rust-test.sh" \
   cargo test --locked -p threadlane-workers --test worker_and_git_foundation -- --test-threads=1
 ```
 
@@ -352,7 +355,7 @@ If `.github/workflows/packaging.yml` is called in source-only mode without
 60-minute hard maximum:
 
 ```sh
-bash scripts/run-ci-with-private-proc.sh \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/scripts/run-ci-rust-test.sh" \
   python3 scripts/run-ci-check.py --timeout-seconds 3600 -- \
   cargo test --workspace --locked -- --test-threads=1
 ```
@@ -366,7 +369,7 @@ child is still live, returns 124, and never reports success. It drains inherited
 output pipes for a bounded interval after child exit and reports incomplete
 cleanup nonzero without claiming escaped descendants were killed. This policy
 applies to CI commands. The manual Linux packaging job runs its serial root
-tests with the private PID namespace and the existing job deadline.
+tests with the same selective runner and the existing job deadline.
 
 Both the `linux-source-validation` quality job and the four `linux-root-tests`
 shards set `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, and
