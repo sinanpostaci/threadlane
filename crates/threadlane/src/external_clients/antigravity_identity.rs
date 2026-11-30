@@ -99,20 +99,24 @@ struct AppBuild {
 }
 
 impl AppBuild {
-    fn load(executable: &Path) -> Result<Self, Error> {
+    fn load(executable: &Path, app: Process, backend: Option<Process>) -> Result<Self, Error> {
         let desktop = canonical_absolute(executable)?;
-        if desktop.file_name().and_then(|name| name.to_str()) != Some("antigravity") {
+        if desktop.file_name().and_then(|name| name.to_str()) != Some("antigravity")
+            || linux::executable(app.pid)? != desktop
+        {
             return Err(unverified());
         }
         let resources = desktop.parent().ok_or_else(unverified)?.join("resources");
+        let backend_path = resources.join("bin/language_server");
+        if let Some(backend) = backend {
+            if linux::executable(backend.pid)? != backend_path {
+                return Err(unverified());
+            }
+        }
         Ok(Self {
             resources: FilePin::prove_file(resources.join("app.asar"), 6_729_546, APP_ASAR_HASH)?,
             desktop: FilePin::prove_file(desktop, 230_010_200, APP_EXECUTABLE_HASH)?,
-            backend: FilePin::prove_file(
-                resources.join("bin/language_server"),
-                230_024_976,
-                APP_BACKEND_HASH,
-            )?,
+            backend: FilePin::prove_file(backend_path, 230_024_976, APP_BACKEND_HASH)?,
         })
     }
 
@@ -168,17 +172,17 @@ pub(super) struct AppProof {
 
 impl AppProof {
     pub(super) fn from_operator(executable: &Path, app_pid: u32) -> Result<Self, Error> {
-        let build = AppBuild::load(executable)?;
         let app = linux::process(app_pid)?;
+        let build = AppBuild::load(executable, app, None)?;
         build.desktop.recheck_process(app)?;
         let backend = build.only_backend_child(app)?;
         Self::new(build, app, backend, None)
     }
 
     pub(super) fn from_backend_child(executable: &Path, child: Process) -> Result<Self, Error> {
-        let build = AppBuild::load(executable)?;
         let backend = linux::process(child.parent)?;
         let app = linux::process(backend.parent)?;
+        let build = AppBuild::load(executable, app, Some(backend))?;
         Self::new(build, app, backend, Some(child))
     }
 
