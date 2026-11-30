@@ -97,10 +97,32 @@ pub(crate) fn init_client_conversation_schema(tx: &Transaction<'_>) -> Result<()
             project TEXT NOT NULL,
             project_fingerprint TEXT NOT NULL,
             invalidated INTEGER NOT NULL CHECK (invalidated IN (0, 1)),
+            session_started INTEGER NOT NULL DEFAULT 0 CHECK (session_started IN (0, 1)),
             binding_id TEXT UNIQUE REFERENCES bindings(binding_id),
             PRIMARY KEY (instance, conversation_id)
          );",
     )?;
+    let has_session_started = {
+        let mut columns = tx.prepare("PRAGMA table_info(antigravity_app_conversation_v1)")?;
+        let mut rows = columns.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(1)? == "session_started" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_session_started {
+        // Earlier candidate rows retained only the latest lifecycle event. None of them
+        // prove that the selected App instance emitted SessionStart for the original chat.
+        tx.execute_batch(
+            "ALTER TABLE antigravity_app_conversation_v1
+             ADD COLUMN session_started INTEGER NOT NULL DEFAULT 0
+             CHECK (session_started IN (0, 1));",
+        )?;
+    }
     Ok(())
 }
 
@@ -170,7 +192,7 @@ impl Core {
         verified_antigravity_binding(&self.conn, key)
     }
 
-    /// Stores one hook observation after verification by the pinned App capture route.
+    /// Stores one verified hook observation. Only SessionStart establishes provenance.
     pub fn record_verified_antigravity_observation(
         &mut self,
         observation: &AntigravityObservation,
@@ -181,13 +203,27 @@ impl Core {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key_params = params![
+            observation.instance,
+            observation.conversation_id,
+            observation.project,
+            project_fingerprint
+        ];
+        if observation.event == AntigravityHookEvent::SessionStart {
+            tx.execute(
+                "INSERT INTO antigravity_app_conversation_v1
+                    (instance, conversation_id, project, project_fingerprint, invalidated, session_started)
+                 VALUES (?1, ?2, ?3, ?4, 0, 1)
+                 ON CONFLICT (instance, conversation_id) DO UPDATE SET session_started = 1
+                 WHERE project = excluded.project AND project_fingerprint = excluded.project_fingerprint",
+                key_params,
+            )?;
+        }
         tx.execute(
-            "INSERT INTO antigravity_app_conversation_v1
-                (instance, conversation_id, project, project_fingerprint, invalidated)
-             VALUES (?1, ?2, ?3, ?4, 0)
-             ON CONFLICT (instance, conversation_id) DO UPDATE SET invalidated = 1
-             WHERE project != excluded.project OR project_fingerprint != excluded.project_fingerprint",
-            params![observation.instance, observation.conversation_id, observation.project, project_fingerprint],
+            "UPDATE antigravity_app_conversation_v1 SET invalidated = 1
+             WHERE instance = ?1 AND conversation_id = ?2
+               AND (project != ?3 OR project_fingerprint != ?4)",
+            key_params,
         )?;
         record_antigravity_observation_tx(&tx, observation)?;
         tx.commit()?;
@@ -312,7 +348,7 @@ fn verified_antigravity_binding(
         .query_row(
             "SELECT project, project_fingerprint, invalidated, binding_id
              FROM antigravity_app_conversation_v1
-             WHERE instance = ?1 AND conversation_id = ?2",
+             WHERE instance = ?1 AND conversation_id = ?2 AND session_started = 1",
             params![key.instance, key.conversation_id],
             |row| {
                 Ok((

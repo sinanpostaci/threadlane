@@ -240,6 +240,87 @@ fn app_enrollment_requires_verified_exact_observation_and_hides_external_owner()
 }
 
 #[test]
+fn only_session_start_establishes_app_provenance_even_for_legacy_rows_and_restarted_backends() {
+    use AntigravityHookEvent::{PreInvocation, SessionStart, StopIdle};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("control.sqlite");
+    let original = AntigravityConversationKey {
+        instance: "a".repeat(64),
+        conversation_id: AGY.into(),
+        project: "/project".into(),
+        project_fingerprint: "0".repeat(64),
+    };
+    let restarted = AntigravityConversationKey {
+        instance: "b".repeat(64),
+        ..original.clone()
+    };
+    let observe = |core: &mut Core, key: &AntigravityConversationKey, event, process_ticks| {
+        core.record_verified_antigravity_observation(
+            &AntigravityObservation {
+                instance: key.instance.clone(),
+                conversation_id: key.conversation_id.clone(),
+                project: key.project.clone(),
+                process_ticks,
+                observed_at_ms: process_ticks * 100,
+                event,
+            },
+            &key.project_fingerprint,
+        )
+        .unwrap();
+    };
+
+    let mut core = Core::open(&database).unwrap();
+    observe(&mut core, &original, SessionStart, 10);
+    let legacy_binding = core.enroll_antigravity_conversation(&original).unwrap();
+    observe(&mut core, &original, StopIdle, 20);
+    drop(core);
+    // An earlier candidate retained the binding and latest lifecycle snapshot, but
+    // its schema had no durable original-chat provenance.
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    conn.execute_batch("ALTER TABLE antigravity_app_conversation_v1 DROP COLUMN session_started")
+        .unwrap();
+    drop(conn);
+
+    let mut core = Core::open(&database).unwrap();
+    assert_eq!(
+        core.get_binding(&legacy_binding).unwrap().label,
+        "Antigravity Desktop"
+    );
+    for key in [&original, &restarted] {
+        observe(&mut core, key, PreInvocation, 30);
+        observe(&mut core, key, StopIdle, 40);
+        assert!(core.resolve_antigravity_conversation(key).is_err());
+        assert!(core.enroll_antigravity_conversation(key).is_err());
+    }
+    assert_eq!(core.antigravity_observations("/project").unwrap().len(), 2);
+
+    // A genuine start can arrive after the later snapshot. It establishes identity
+    // without overwriting the most recent lifecycle event.
+    observe(&mut core, &restarted, SessionStart, 25);
+    assert_eq!(
+        core.resolve_antigravity_conversation(&restarted).unwrap(),
+        None
+    );
+    let current_binding = core.enroll_antigravity_conversation(&restarted).unwrap();
+    assert_ne!(current_binding, legacy_binding);
+    observe(&mut core, &restarted, PreInvocation, 50);
+    assert_eq!(
+        core.resolve_antigravity_conversation(&restarted).unwrap(),
+        Some(current_binding)
+    );
+    let moved = AntigravityConversationKey {
+        project: "/moved".into(),
+        project_fingerprint: "1".repeat(64),
+        ..restarted.clone()
+    };
+    observe(&mut core, &moved, StopIdle, 60);
+    observe(&mut core, &restarted, SessionStart, 70);
+    assert!(core.resolve_antigravity_conversation(&restarted).is_err());
+    assert!(core.enroll_antigravity_conversation(&moved).is_err());
+}
+
+#[test]
 fn distinct_same_tick_app_hooks_remain_ambiguous_in_either_arrival_order() {
     use AntigravityHookEvent::{AmbiguousSameTick, PreInvocation, SessionStart, StopBackground};
 
