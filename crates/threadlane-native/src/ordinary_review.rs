@@ -46,7 +46,7 @@ pub struct ReviewScopeParams {
     pub item_id: String,
     /// Exact source files explicitly selected within the authorized human scope.
     pub source_files: Vec<String>,
-    /// Optional canonical path of a registered detached worktree at the approved correction base.
+    /// Optional canonical path of a registered detached worktree of the approved repository at the exact base. Requires selected source files.
     pub source_worktree: Option<PathBuf>,
 }
 
@@ -441,7 +441,7 @@ pub(crate) fn inspect_review_source<T>(
             )
             .map_err(|_| "Could not verify the bound source checkout HEAD.")?;
             if head.stdout_bytes.strip_suffix(b"\n") != Some(base.as_bytes()) {
-                return Err("Bound source checkout HEAD differs from the approved base. Select the registered detached correction worktree when preparing a new scope.");
+                return Err("Bound source checkout HEAD differs from the approved base. For a new scope, preselect a registered detached source worktree at the approved base.");
             }
             Ok(inspect(repository))
         }
@@ -1634,6 +1634,9 @@ pub(crate) fn source_baseline_refusal_message(
         }
         (Some("file_read_failed"), _) => {
             "Source baseline inspection failed (file_read_failed): a selected reference file could not be read or compared at the base."
+        }
+        (Some("protected_path"), _) => {
+            "Source baseline inspection failed (protected_path): a protected path was selected or found among the checkout's changes, including ignored files."
         }
         (Some(_), _) => "Source baseline inspection failed.",
         (None, false) => {

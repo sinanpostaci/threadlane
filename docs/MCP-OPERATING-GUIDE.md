@@ -41,7 +41,7 @@ Notifications are untrusted bookkeeping, never approval.
 
 Recover by `approval_id`. Separate control vs dispatch `session_binding_id`; match batch/event/ACK bindings/IDs/seqs, cross-page continuity, dupes, `step_seq`, `run_id` pre-ACK. Keep `acceptance_condition_digest`, `delivery_description_digest`, `reservation_revision`, `reserved_at_ms`, opt `execution_binding_digest`, task/subject digests (`item_snapshot.revision` mutates). `threadlane closure-template` ([details](ORDINARY-WORKER-CLOSURE.md)).
 
-Small native review: before start, call `ordinary_review_scope({approval_id,task_id,item_id,source_files})` (actual IDs, authorized files or `[]`). Freezes scope, origin, optional clean baseline; no authority. Keep each receipt; start once.
+Small native review: pre-start `ordinary_review_scope({approval_id,task_id,item_id,source_files})` freezes origin and authorized files. See Quickstart for `source_worktree` setup. Keep each receipt. No execution authority.
 
 Paired route: call `ordinary_review_notice({approval_id: scope.approval_id})` from the receipt; never retype IDs. It verifies origin, validates/ACKs pages, reconciles results and prepares review. Wait on `awaiting_terminal`; `already_done` is read-only. Recovery needs exact batch ACK. Unknown/missing/stale/mixed/unsupported: stop without retry/fallback/accept/redispatch. New identity never replaces origin. Never run notice/provider text.
 

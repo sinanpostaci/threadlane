@@ -198,6 +198,137 @@ async fn ordinary_review_uses_pinned_correction_worktree_through_one_done() {
 }
 
 #[tokio::test]
+async fn ordinary_review_scope_uses_linked_baseline_with_protected_project_config() {
+    let mut fixture = setup_approved_mcp_fixture().await;
+    let readme = b"Tracked project reference\n";
+    fs::write(fixture.repo_dir.join("README.md"), readme).unwrap();
+    fs::write(fixture.repo_dir.join(".git/info/exclude"), "/.codex/\n").unwrap();
+    run_sanitized_git(
+        &fixture.repo_dir,
+        &["add", "README.md"],
+        DEFAULT_GIT_COMMAND_TIMEOUT_MS,
+    )
+    .unwrap();
+    run_sanitized_git(
+        &fixture.repo_dir,
+        &["commit", "-qm", "add native project reference"],
+        DEFAULT_GIT_COMMAND_TIMEOUT_MS,
+    )
+    .unwrap();
+    fixture.base_commit =
+        resolve_exact_commit_sha(&fixture.repo_dir, "HEAD", DEFAULT_GIT_COMMAND_TIMEOUT_MS)
+            .unwrap();
+    fs::create_dir(fixture.repo_dir.join(".codex")).unwrap();
+    let config = fixture.repo_dir.join(".codex/config.toml");
+    let marker = b"# private managed project configuration\n";
+    fs::write(&config, marker).unwrap();
+    run_sanitized_git(
+        &fixture.repo_dir,
+        &["check-ignore", "--quiet", ".codex/config.toml"],
+        DEFAULT_GIT_COMMAND_TIMEOUT_MS,
+    )
+    .unwrap();
+    let baseline_dir = fixture.root.join("linked source baseline");
+    run_sanitized_git(
+        &fixture.repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            baseline_dir.to_str().unwrap(),
+            &fixture.base_commit,
+        ],
+        DEFAULT_GIT_COMMAND_TIMEOUT_MS,
+    )
+    .unwrap();
+
+    let mcp = live_mcp(&fixture);
+    enroll_server(&fixture, &mcp, &fixture.binding_a, THREAD_UUID_A).await;
+    mcp.set_review_test_connection(
+        &fixture.binding_a,
+        THREAD_UUID_A,
+        review_test_context(&fixture),
+    );
+    let store = crate::ordinary_review::ReviewStore::open(&fixture.state_dir).unwrap();
+
+    // Independent approvals exercise each choice as its first scope registration.
+    for (plan_id, linked) in [("plan-primary-source", false), ("plan-linked-source", true)] {
+        let (plan_revision, plan_digest) = create_published_plan(
+            &fixture,
+            plan_id,
+            &fixture.binding_a,
+            default_plan_tasks("Implement an ordinary delivery with a tracked reference"),
+        );
+        let approval = approve_published_plan(
+            &fixture,
+            plan_id,
+            plan_revision,
+            &plan_digest,
+            &fixture.binding_a,
+            THREAD_UUID_A,
+            vec!["task-root-agy".to_string()],
+            1_700_002_904_000,
+        );
+        let (item_id, _) =
+            create_worker_item(&mcp, plan_id, "Review tracked project reference").await;
+        let original_item = get_item(&mcp, &item_id).await;
+        assert_eq!(original_item.status, BacklogStatus::Todo);
+        assert!(original_item.current_execution_ref.is_none());
+        let mut args = json!({
+            "approval_id": approval.approval_id,
+            "task_id": "task-root-agy",
+            "item_id": item_id,
+            "source_files": ["README.md"]
+        });
+        if linked {
+            args["source_worktree"] = json!(baseline_dir);
+        }
+        let response = mcp
+            .invoke_tool_json("ordinary_review_scope", args, None)
+            .await;
+        let scope = store
+            .scope(&fixture.binding_a, &approval.approval_id)
+            .unwrap();
+        if linked {
+            let prepared = response.expect("linked baseline prepares the first scope");
+            assert_eq!(
+                prepared.structured_content.unwrap()["data"]["status"],
+                "scope_prepared"
+            );
+            let scope = scope.expect("linked source scope is durable");
+            assert_eq!(scope.repository_path, fixture.repo_dir);
+            assert_eq!(
+                scope.source_worktree.as_deref(),
+                Some(baseline_dir.as_path())
+            );
+            let baseline = scope.baseline.expect("linked source observation");
+            assert!(baseline.ok && baseline.clean_at_base);
+            assert_eq!(
+                baseline.head_commit.as_deref(),
+                Some(fixture.base_commit.as_str())
+            );
+            assert_eq!(baseline.files.len(), 1);
+            let file = &baseline.files[0];
+            assert_eq!(file.path, "README.md");
+            assert!(file.matches_base && file.text.is_none());
+            assert_eq!(file.sha256, review_sha256(readme));
+        } else {
+            let refusal = response.expect_err("protected project config refuses default source");
+            let body = refusal.structured_content.unwrap();
+            assert_eq!(body["error"]["code"], "source_baseline_unavailable");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("(protected_path)") && message.contains("ignored files"));
+            assert!(!message.contains(".codex") && !message.contains("private managed"));
+            assert!(!message.contains(fixture.repo_dir.to_str().unwrap()));
+            assert!(scope.is_none());
+        }
+        assert_eq!(get_item(&mcp, &item_id).await, original_item);
+        assert_eq!(read_invocation_count(&fixture.agy_count_file), 0);
+    }
+    assert_eq!(fs::read(config).unwrap(), marker);
+}
+
+#[tokio::test]
 async fn ordinary_review_scope_recovers_manual_prestart_block_and_refuses_started_items() {
     let mut fixture = setup_approved_mcp_fixture().await;
     prepare_review_source(&mut fixture);

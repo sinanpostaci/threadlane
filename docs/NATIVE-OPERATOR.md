@@ -62,6 +62,11 @@ project when there is no unique verified match. Create a new project only on
 explicit request. Keep isolated Worker worktrees out of native project selection
 and creation.
 
+For ordinary native review, preselect a clean [linked source baseline](ORDINARY-WORKER-CLOSURE.md#source-baseline-setup)
+when project-local managed configuration makes the paired checkout ineligible.
+Keep the same verified project and approval. Prepare the linked worktree before
+the first scope registration and keep it available for the original review.
+
 For ordinary new work, shorten Coworker preparation to targeted current reads
 (standalone fixture edits are not product-source edits requiring broad Threadlane
 docs), the per-chat backlog, one published exact task plan, and real recorded

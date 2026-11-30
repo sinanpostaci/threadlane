@@ -9,6 +9,32 @@ digest-only `inspect-delivery` route reads up to 16 MiB per file and 32 MiB tota
 Keep a visible check pending when the selected evidence cannot establish the
 acceptance condition.
 
+## Source baseline setup
+
+For selected tracked source files, check the baseline choice before the first
+`ordinary_review_scope` call. The paired checkout is the default. Its Git-ignored
+local files still count during review inspection. A managed project file such
+as `.codex/config.toml` can make it ineligible even when Git's default status
+looks clean. Leave the native project configuration in place.
+
+When the paired checkout cannot provide a clean baseline, prepare a separate
+linked Git worktree in an authorized private scratch location from the verified
+project at the frozen approval commit. For example, run
+`git -C "$project_root" worktree add --detach "$source_worktree" "$base_commit"`
+with the verified canonical project path, a new absolute canonical scratch
+path, and the exact frozen commit. Keep the detached worktree clean through
+review, including ignored files. Pass its canonical path as `source_worktree`
+together with the original authorized `source_files` at initial registration.
+Threadlane checks the shared Git registry, the exact base and the physical
+source files. The paired project and approved repository stay the same.
+
+If registration returns `source_baseline_unavailable`, preserve the refusal and
+stop before Worker start. Do not automatically retry, switch sources, or drop
+required files. Treat `protected_path` in the sanitized diagnostic as a
+protected file selection or a protected change in the chosen checkout.
+
+## Scope receipt and review
+
 For native review, retain the successful `ordinary_review_scope` response's
 `structuredContent.data` with the originating binding and backlog item. Keep a
 separate receipt for each parallel task. Use the original scope receipt for

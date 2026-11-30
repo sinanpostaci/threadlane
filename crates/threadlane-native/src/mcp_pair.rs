@@ -4495,7 +4495,7 @@ impl PairedMcpServer {
                 binding,
                 TOOL,
                 "invalid_source_scope",
-                "A correction worktree requires selected source files.",
+                "A separate source worktree requires selected source files.",
             ));
         }
         let origin = self.review_origin(TOOL, binding, thread)?;
@@ -7856,7 +7856,7 @@ impl PairedMcpServer {
     /// Freezes the explicitly selected source-read scope before guarded Worker start.
     #[tool(
         name = "ordinary_review_scope",
-        description = "Before guarded Worker start, freeze the exact human-authorized source files for this original approval, task and unstarted Worker item. Empty source_files requests no source text. This operator selection grants no execution or semantic acceptance authority.",
+        description = "Before guarded Worker start, freeze the exact human-authorized source files for this original approval, task and unstarted Worker item. If the paired checkout cannot serve as a clean baseline, select an eligible linked source_worktree at the approved base before registration (see ordinary Worker quickstart). Empty source_files requests no source text. This operator selection grants no execution or semantic acceptance authority.",
         annotations(
             title = "Prepare Ordinary Review Scope",
             read_only_hint = false,

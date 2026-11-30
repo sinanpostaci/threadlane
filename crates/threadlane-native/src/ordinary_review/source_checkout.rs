@@ -1,4 +1,4 @@
-//! Select a correction source by its entry in the approved repository's Git registry.
+//! Verify a linked source checkout against the approved repository's Git registry.
 use std::fs;
 use std::path::{Path, PathBuf};
 use threadlane_workers::run_sanitized_git_bytes;
