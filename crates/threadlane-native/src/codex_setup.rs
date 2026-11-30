@@ -629,11 +629,8 @@ pub fn resolve_native_mcp_executable_with(
 ) -> Result<PathBuf, NativeError> {
     ensure_platform_supported()?;
 
-    if let Some(canonical_self) = current_exe.and_then(|exe| fs::canonicalize(exe).ok()) {
-        let sibling = canonical_self.with_file_name(DEFAULT_NATIVE_MCP_EXECUTABLE_NAME);
-        if let Ok(validated) = validate_mcp_executable_path(&sibling) {
-            return Ok(validated);
-        }
+    if let Some(sibling) = current_exe.and_then(packaged_native_mcp) {
+        return Ok(sibling);
     }
 
     if let Some(paths) = path_env {
@@ -652,6 +649,33 @@ pub fn resolve_native_mcp_executable_with(
         NativeErrorCode::NotConfigured,
         "threadlane-native-mcp executable was not found next to the current executable or on PATH",
     ))
+}
+
+#[cfg(unix)]
+fn packaged_native_mcp(current_exe: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let setup = fs::canonicalize(current_exe).ok()?;
+    let bin = setup.parent()?;
+    let server =
+        validate_mcp_executable_path(&bin.join(DEFAULT_NATIVE_MCP_EXECUTABLE_NAME)).ok()?;
+    let owner = fs::metadata(&setup).ok()?.uid();
+    // A loose binary in a shared directory does not establish package ownership.
+    if server.parent()? != bin {
+        return None;
+    }
+    for path in [bin, server.as_path()] {
+        let metadata = fs::metadata(path).ok()?;
+        if metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    Some(server)
+}
+
+#[cfg(not(unix))]
+fn packaged_native_mcp(_: &Path) -> Option<PathBuf> {
+    None
 }
 
 /// Builds the exact 14-element argument vector for the standard owned managed
@@ -2875,7 +2899,19 @@ OTHER_TOKEN = "secret-other-token-999"
                 .unwrap();
         assert_eq!(resolved_from_sibling, sibling_mcp);
 
-        fs::remove_file(sibling_mcp).unwrap();
+        for (dir_mode, file_mode) in [(0o777, 0o755), (0o755, 0o775)] {
+            fs::set_permissions(&sibling_dir, fs::Permissions::from_mode(dir_mode)).unwrap();
+            fs::set_permissions(&sibling_mcp, fs::Permissions::from_mode(file_mode)).unwrap();
+            assert_eq!(
+                resolve_native_mcp_executable_with(
+                    Some(path_bin_dir.as_os_str()),
+                    Some(&fake_desktop)
+                )
+                .unwrap(),
+                path_mcp
+            );
+        }
+        fs::remove_file(&sibling_mcp).unwrap();
         let resolved_from_path =
             resolve_native_mcp_executable_with(Some(path_bin_dir.as_os_str()), Some(&fake_desktop))
                 .unwrap();

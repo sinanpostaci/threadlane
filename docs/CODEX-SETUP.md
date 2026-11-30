@@ -67,7 +67,7 @@ threadlane-codex-setup \
 - `--check`: Inspect in read-only mode (`mode: "check"`). Never creates or modifies directories, lock files, receipts, or `config.toml`.
 - `--project-dir <ABS>`: Explicit opt-in to register only in `<project-dir>/.codex/config.toml`. The project directory must already exist and be supplied as a clean canonical absolute directory with no symlink component. The CLI does not create the project, change project trust, edit user-level configuration, or touch other projects. Apply may create `<project-dir>/.codex` for the registration; `--check` creates nothing. Mutually exclusive with `--codex-home`; `CODEX_HOME` is not consulted when this flag is set.
 - `--codex-home <DIR>`: Optional explicit Codex home directory. When omitted and `--project-dir` is absent, resolves `CODEX_HOME`, then `$HOME/.codex`. Mutually exclusive with `--project-dir`.
-- `--mcp-executable <ABS>` (alias `--mcp-binary <ABS>`): Optional explicit path to `threadlane-native-mcp`. When omitted, prefers a valid `threadlane-native-mcp` next to the canonical setup executable and falls back to `PATH`. An explicit path takes precedence over both.
+- `--mcp-executable <ABS>` (alias `--mcp-binary <ABS>`) selects the exact server. With this option omitted, setup prefers an executable in its own canonical directory. The directory and server must have the same owner as setup and disallow group and other writes. Setup falls back to `PATH` when it cannot identify a packaged server.
 - `--state-dir <DIR>`: Threadlane runtime supervisor state directory.
 - `--pairing-dir <DIR>`: Private (`0700`) native MCP pairing directory.
 - `--registry-dir <DIR>`: Workflow registry directory (`registry.json`).
