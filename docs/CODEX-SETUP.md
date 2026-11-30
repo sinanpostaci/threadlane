@@ -67,7 +67,7 @@ threadlane-codex-setup \
 - `--check`: Inspect in read-only mode (`mode: "check"`). Never creates or modifies directories, lock files, receipts, or `config.toml`.
 - `--project-dir <ABS>`: Explicit opt-in to register only in `<project-dir>/.codex/config.toml`. The project directory must already exist and be supplied as a clean canonical absolute directory with no symlink component. The CLI does not create the project, change project trust, edit user-level configuration, or touch other projects. Apply may create `<project-dir>/.codex` for the registration; `--check` creates nothing. Mutually exclusive with `--codex-home`; `CODEX_HOME` is not consulted when this flag is set.
 - `--codex-home <DIR>`: Optional explicit Codex home directory. When omitted and `--project-dir` is absent, resolves `CODEX_HOME`, then `$HOME/.codex`. Mutually exclusive with `--project-dir`.
-- `--mcp-executable <ABS>` (alias `--mcp-binary <ABS>`): Optional explicit path to `threadlane-native-mcp`. When omitted, resolves `threadlane-native-mcp` from `PATH`, then falls back to the canonical sibling of the running binary.
+- `--mcp-executable <ABS>` (alias `--mcp-binary <ABS>`): Optional explicit path to `threadlane-native-mcp`. When omitted, prefers a valid `threadlane-native-mcp` next to the canonical setup executable and falls back to `PATH`. An explicit path takes precedence over both.
 - `--state-dir <DIR>`: Threadlane runtime supervisor state directory.
 - `--pairing-dir <DIR>`: Private (`0700`) native MCP pairing directory.
 - `--registry-dir <DIR>`: Workflow registry directory (`registry.json`).
@@ -89,19 +89,22 @@ its existing connection:
 /absolute/development/target/debug/threadlane-codex-setup \
   --project-dir /absolute/trusted-project \
   --mcp-executable /absolute/development/target/debug/threadlane-native-mcp \
-  --state-dir /absolute/trusted-project/.threadlane/runtime \
-  --pairing-dir /absolute/trusted-project/.threadlane/pairing \
-  --registry-dir /absolute/trusted-project/.threadlane/registry \
-  --plans-dir /absolute/trusted-project/.threadlane/plans \
-  --authority-dir /absolute/trusted-project/.threadlane/authority \
-  --sessions-dir /absolute/trusted-project/.threadlane/sessions \
-  --management-dir /absolute/trusted-project/.threadlane/codex-setup
+  --state-dir /absolute/private-threadlane-state/runtime \
+  --pairing-dir /absolute/private-threadlane-state/pairing \
+  --registry-dir /absolute/private-threadlane-state/registry \
+  --plans-dir /absolute/private-threadlane-state/plans \
+  --authority-dir /absolute/private-threadlane-state/authority \
+  --sessions-dir /absolute/private-threadlane-state/sessions \
+  --management-dir /absolute/private-threadlane-state/codex-setup
 ```
 
 Run the same command with `--check` first, then run it without `--check` to apply.
 The six runtime store paths and the management directory must be distinct canonical
-absolute paths; use private (`0700`) directories appropriate for the project and keep
-runtime stores and setup receipts out of source control. Use a management directory
+absolute paths. Use private (`0700`) directories outside the project checkout for
+runtime stores and setup receipts. For Worker acceptance that checks existing tracked
+files, select a [clean linked source baseline](ORDINARY-WORKER-CLOSURE.md#source-baseline-setup)
+before guarded start. The ignored managed configuration can make the paired checkout
+ineligible for that review. Use a management directory
 dedicated to this selected configuration path because its ownership receipt is bound
 to the exact `config.toml` path. This command registers configuration only. It does
 not trust the project, enroll a chat, create approvals, or start a host.
@@ -114,12 +117,14 @@ that a live chat has read the table. Use Codex's own project trust and
 effective-configuration surfaces to verify those separate facts. A project configuration
 can be shared by all chats in that project.
 
-After the project is trusted and a fresh thread is started, continue with an ordinary
-same-chat follow-up without per-call configuration overrides. Verify that the running
-MCP process uses the expected development binary/package and the intended project
-stores, and that the original binding is unchanged. If any of those differ, stop and
-report the drift; do not rebind, rewrite configuration, edit another chat's metadata,
-or continue with uncertain scope.
+Once Codex reports that the trusted project layer selects the intended MCP
+executable and stores, open a fresh chat in that project. From that chat, call
+`connect_current_chat` and `operating_guide` and check the returned thread, binding,
+project root and [serving package identity](CONTROL-RUNTIME-UPGRADE.md#compare-the-desktop-and-a-connected-chat)
+before planning or approving work. Continue in the same chat without per-call
+configuration overrides. A same-chat follow-up must retain the binding, and a
+separate chat in the same project must have its own binding. Stop on any mismatch
+and preserve the existing connections while inspecting the effective settings.
 
 ### JSON Output (`CodexSetupReport`)
 

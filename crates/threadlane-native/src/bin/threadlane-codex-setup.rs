@@ -56,7 +56,7 @@ pub struct CodexSetupCli {
     )]
     pub codex_home: Option<PathBuf>,
 
-    /// Optional explicit path to the `threadlane-native-mcp` executable (defaults to `PATH` lookup, then canonical sibling of current executable).
+    /// Optional explicit path to the `threadlane-native-mcp` executable (defaults to a canonical sibling of the setup executable, then `PATH` lookup).
     #[arg(
         long = "mcp-executable",
         visible_alias = "mcp-binary",
@@ -173,7 +173,7 @@ fn execute_cli(cli: CodexSetupCli) -> CodexSetupReport {
                     mode,
                     config_path_display,
                     "invalid_executable",
-                    "Unable to resolve a valid threadlane-native-mcp executable on PATH or next to the current binary.",
+                    "Unable to resolve a valid threadlane-native-mcp executable next to the setup executable or on PATH.",
                 );
             }
         },

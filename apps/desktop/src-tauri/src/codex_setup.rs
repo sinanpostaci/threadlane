@@ -358,7 +358,7 @@ pub(crate) fn execute_desktop_codex_mcp_setup(
                 mode,
                 config_path_display,
                 "invalid_executable",
-                "Unable to resolve a valid threadlane-native-mcp executable on PATH or next to the desktop binary.",
+                "Unable to resolve a valid threadlane-native-mcp executable next to the desktop binary or on PATH.",
             );
         }
     };

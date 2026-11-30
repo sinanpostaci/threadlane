@@ -613,8 +613,9 @@ where
     Ok(clean)
 }
 
-/// Resolves and validates the active `threadlane-native-mcp` executable from `PATH` first,
-/// falling back to the canonical sibling of `std::env::current_exe()`.
+/// Resolves a valid `threadlane-native-mcp` next to the canonical current executable,
+/// falling back to `PATH`. This keeps an explicitly launched setup package with its own
+/// MCP server even when another version is installed on `PATH`.
 pub fn resolve_native_mcp_executable() -> Result<PathBuf, NativeError> {
     let current_exe = std::env::current_exe().ok();
     resolve_native_mcp_executable_with(std::env::var_os("PATH").as_deref(), current_exe.as_deref())
@@ -628,6 +629,13 @@ pub fn resolve_native_mcp_executable_with(
 ) -> Result<PathBuf, NativeError> {
     ensure_platform_supported()?;
 
+    if let Some(canonical_self) = current_exe.and_then(|exe| fs::canonicalize(exe).ok()) {
+        let sibling = canonical_self.with_file_name(DEFAULT_NATIVE_MCP_EXECUTABLE_NAME);
+        if let Ok(validated) = validate_mcp_executable_path(&sibling) {
+            return Ok(validated);
+        }
+    }
+
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
@@ -640,20 +648,9 @@ pub fn resolve_native_mcp_executable_with(
         }
     }
 
-    if let Some(exe) = current_exe {
-        if let Ok(canonical_self) = fs::canonicalize(exe) {
-            if let Some(parent_dir) = canonical_self.parent() {
-                let sibling = parent_dir.join(DEFAULT_NATIVE_MCP_EXECUTABLE_NAME);
-                if let Ok(validated) = validate_mcp_executable_path(&sibling) {
-                    return Ok(validated);
-                }
-            }
-        }
-    }
-
     Err(NativeError::new(
         NativeErrorCode::NotConfigured,
-        "threadlane-native-mcp executable was not found on PATH or next to the current executable",
+        "threadlane-native-mcp executable was not found next to the current executable or on PATH",
     ))
 }
 
@@ -2866,20 +2863,22 @@ OTHER_TOKEN = "secret-other-token-999"
             orig_xdg.join("threadlane").join("runtime")
         );
 
-        // Executable resolution: PATH first, then canonical sibling of current_exe.
+        // Prefer the bundled sibling. A standalone setup executable still uses PATH.
         let path_bin_dir = tmp.path().join("path-bin");
         let path_mcp = write_fake_mcp_binary(&path_bin_dir, DEFAULT_NATIVE_MCP_EXECUTABLE_NAME);
         let sibling_dir = tmp.path().join("bundle-bin");
         let fake_desktop = write_fake_mcp_binary(&sibling_dir, "threadlane-desktop");
         let sibling_mcp = write_fake_mcp_binary(&sibling_dir, DEFAULT_NATIVE_MCP_EXECUTABLE_NAME);
 
+        let resolved_from_sibling =
+            resolve_native_mcp_executable_with(Some(path_bin_dir.as_os_str()), Some(&fake_desktop))
+                .unwrap();
+        assert_eq!(resolved_from_sibling, sibling_mcp);
+
+        fs::remove_file(sibling_mcp).unwrap();
         let resolved_from_path =
             resolve_native_mcp_executable_with(Some(path_bin_dir.as_os_str()), Some(&fake_desktop))
                 .unwrap();
         assert_eq!(resolved_from_path, path_mcp);
-
-        let resolved_from_sibling =
-            resolve_native_mcp_executable_with(None, Some(&fake_desktop)).unwrap();
-        assert_eq!(resolved_from_sibling, sibling_mcp);
     }
 }

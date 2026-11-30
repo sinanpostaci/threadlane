@@ -218,10 +218,28 @@ async fn ordinary_review_scope_uses_linked_baseline_with_protected_project_confi
     fixture.base_commit =
         resolve_exact_commit_sha(&fixture.repo_dir, "HEAD", DEFAULT_GIT_COMMAND_TIMEOUT_MS)
             .unwrap();
-    fs::create_dir(fixture.repo_dir.join(".codex")).unwrap();
-    let config = fixture.repo_dir.join(".codex/config.toml");
-    let marker = b"# private managed project configuration\n";
-    fs::write(&config, marker).unwrap();
+    let config_home = fixture.repo_dir.join(".codex");
+    let config = config_home.join("config.toml");
+    let fake_mcp = fixture.root.join("bin/threadlane-native-mcp");
+    fs::write(&fake_mcp, b"#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&fake_mcp, fs::Permissions::from_mode(0o700)).unwrap();
+    let registration =
+        crate::codex_setup::apply_codex_mcp_setup(&crate::codex_setup::CodexSetupRequest {
+            codex_home: config_home,
+            mcp_executable: fake_mcp,
+            state_dir: fixture.state_dir.clone(),
+            pairing_dir: fixture.pairing_dir.clone(),
+            registry_dir: fixture.registry_dir.clone(),
+            plans_dir: fixture.plans_dir.clone(),
+            authority_dir: fixture.authority_dir.clone(),
+            sessions_dir: fixture.sessions_dir.clone(),
+            management_dir: fixture.root.join("codex-setup"),
+        });
+    assert_eq!(
+        registration.state,
+        crate::codex_setup::CodexSetupState::Registered
+    );
+    let config_bytes = fs::read(&config).unwrap();
     run_sanitized_git(
         &fixture.repo_dir,
         &["check-ignore", "--quiet", ".codex/config.toml"],
@@ -318,14 +336,14 @@ async fn ordinary_review_scope_uses_linked_baseline_with_protected_project_confi
             assert_eq!(body["error"]["code"], "source_baseline_unavailable");
             let message = body["error"]["message"].as_str().unwrap();
             assert!(message.contains("(protected_path)") && message.contains("ignored files"));
-            assert!(!message.contains(".codex") && !message.contains("private managed"));
+            assert!(!message.contains(".codex") && !message.contains("threadlane-native-mcp"));
             assert!(!message.contains(fixture.repo_dir.to_str().unwrap()));
             assert!(scope.is_none());
         }
         assert_eq!(get_item(&mcp, &item_id).await, original_item);
         assert_eq!(read_invocation_count(&fixture.agy_count_file), 0);
     }
-    assert_eq!(fs::read(config).unwrap(), marker);
+    assert_eq!(fs::read(config).unwrap(), config_bytes);
 }
 
 #[tokio::test]
