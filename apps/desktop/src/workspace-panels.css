@@ -1722,6 +1722,10 @@
   overflow-wrap: anywhere;
 }
 
+.tl-cw-empty-copy > :is(h3, p) {
+  margin: 0;
+}
+
 .tl-cw-empty-title {
   display: inline-flex;
   align-items: center;

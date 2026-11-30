@@ -4154,10 +4154,10 @@ export function WorkspaceChatWorkSurface({
                   data-workspace-empty-kind="healthy-empty"
                 >
                   <div className="tl-cw-empty-copy">
-                    <strong className="tl-cw-empty-title">Open a Codex project chat</strong>
-                    <span>
+                    <h3 className="tl-cw-empty-title">Open a Codex project chat</h3>
+                    <p>
                       In your project chat, ask <code>Use $threadlane to track a task in this chat: check the project README.</code>
-                    </span>
+                    </p>
                   </div>
                   {onOpenCodexSettings ? (
                     <div className="tl-cw-empty-actions">

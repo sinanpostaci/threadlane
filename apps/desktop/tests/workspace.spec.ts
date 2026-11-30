@@ -6337,9 +6337,19 @@ test.describe('UX-02/03/04/05 desktop ergonomics and honesty invariants', () => 
     await expect(page.locator('#app .tl-app-shell, #app .tl-app').first()).toBeVisible();
 
     // 1. Healthy empty directs the user to open a Codex project chat (never unavailable copy).
-    const healthyCard = page.locator('[data-workspace-empty-kind="healthy-empty"]');
+    const healthyCard = page
+      .getByRole('log', { name: 'Chat activity stream' })
+      .getByRole('status')
+      .and(page.locator('[data-workspace-empty-kind="healthy-empty"]'));
     await expect(healthyCard).toBeVisible();
-    await expect(healthyCard).toContainText('Open a Codex project chat');
+    await expect(healthyCard.getByRole('heading', {
+      level: 3,
+      name: 'Open a Codex project chat',
+      exact: true,
+    })).toBeVisible();
+    await expect(healthyCard.getByRole('paragraph')).toHaveText(
+      'In your project chat, ask Use $threadlane to track a task in this chat: check the project README.',
+    );
     await expect(page.getByText('Chat identity is unavailable.')).toHaveCount(0);
     await expect(page.locator('[data-workspace-empty-kind="unavailable"]')).toHaveCount(0);
 
