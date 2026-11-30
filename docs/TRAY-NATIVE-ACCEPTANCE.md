@@ -43,8 +43,10 @@ acceptance.
       before the pointer reaches the popup. One such handback keeps the popup visible if
       the open attempt is current, the popup has received no pointer entry or key press,
       and every admitted outside-click backdrop has enabled its bounded input region.
-      An outside press, Escape while the popup has keyboard focus, repeated tray activation,
-      and ordinary focus loss after popup interaction still dismiss. GTK and Wayland expose
+      Escape in the main window dismisses that specific live popup after focus returns;
+      ordinary main-window keyboard handling resumes when the popup closes or the attempt is
+      replaced. An outside press, Escape in the popup, repeated tray activation, and
+      ordinary focus loss after popup interaction still dismiss. GTK and Wayland expose
       focus state without a cause for the change. The one-shot check uses the app's own
       keyboard mode request and a bounded interval for the initial focus loss.
   - Native Wayland (`zwlr_layer_shell_v1` v4+) empty-workspace and multi-monitor outside-click
@@ -543,5 +545,6 @@ new WebKit/Tauri webviews, global input hooks, root privileges, or extra tray ba
      SNI call, popup output and keyboard mode transition. With no subsequent input, the
      popup must remain painted after the mode transition and a poll on the compositor-selected
      output. Verify explicit repeat-click close, an inside action after reopen, Escape while
-     the popup has keyboard focus, and first outside-press dismissal on the other workspace.
+     the popup has keyboard focus, Escape from the main window after the initial handback, and
+     first outside-press dismissal on the other workspace.
      Fallback visibility qualifies separately from placement on the clicked output.

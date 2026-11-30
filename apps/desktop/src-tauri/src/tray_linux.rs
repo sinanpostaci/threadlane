@@ -1947,6 +1947,7 @@ enum InitialFocusHandback {
     Inactive,
     Eligible,
     Requested(Instant),
+    Preserved,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2268,7 +2269,18 @@ impl WaylandLayerFocusTracker {
     }
 
     fn on_popup_input(&mut self) {
-        self.initial_focus_handback = InitialFocusHandback::Inactive;
+        if !matches!(self.initial_focus_handback, InitialFocusHandback::Preserved) {
+            self.initial_focus_handback = InitialFocusHandback::Inactive;
+        }
+    }
+
+    fn main_escape_epoch(&self, now: Instant) -> Option<(u64, u64)> {
+        // A main-window Escape can arrive after focus has returned but before the deferred check.
+        (self.mapped
+            && !self.is_fenced_or_superseded(self.open_generation)
+            && (matches!(self.initial_focus_handback, InitialFocusHandback::Preserved)
+                || self.deferred_focus_check(now).initial_handback_pending))
+            .then_some((self.open_generation, self.latest_attempt_ticket))
     }
 
     fn expect_initial_focus_handback(&mut self) {
@@ -2351,18 +2363,22 @@ impl WaylandLayerFocusTracker {
                 self.initial_focus_handback,
                 InitialFocusHandback::Requested(_)
             );
+        let dismissible = self.mapped
+            && window_currently_visible
+            && !window_currently_active
+            && !self.pointer_inside;
+        let preserve_on_handback = initial_handback && dismissible && main_refocused_with_backdrops;
         if initial_handback {
-            self.initial_focus_handback = InitialFocusHandback::Inactive;
+            self.initial_focus_handback = if preserve_on_handback {
+                InitialFocusHandback::Preserved
+            } else {
+                InitialFocusHandback::Inactive
+            };
         }
-        if !self.mapped
-            || !window_currently_visible
-            || window_currently_active
-            || self.pointer_inside
-            || (initial_handback && main_refocused_with_backdrops)
-        {
-            WaylandFocusCheckDecision::KeepOpen
-        } else {
+        if dismissible && !preserve_on_handback {
             WaylandFocusCheckDecision::DismissPopover
+        } else {
+            WaylandFocusCheckDecision::KeepOpen
         }
     }
 }
@@ -7079,7 +7095,8 @@ fn resolve_main_window_monitor_index(app: &AppHandle, display: &gdk::Display) ->
 
 /// Attaches a non-intrusive click listener to Threadlane's `main` window hierarchy so clicking
 /// anywhere on `main` immediately dismisses an open `tray` popover even on Wayland compositors
-/// where layer-shell surfaces hold keyboard interactivity.
+/// where layer-shell surfaces hold keyboard interactivity. Escape from `main` is reserved only
+/// while the popup stayed open after returning keyboard focus to `main`.
 #[cfg(target_os = "linux")]
 pub fn attach_linux_main_window_outside_click_guard(app: &AppHandle) {
     if !gtk::is_initialized_main_thread() {
@@ -7110,7 +7127,7 @@ pub fn attach_linux_main_window_outside_click_guard(app: &AppHandle) {
     let root_widget: gtk::Widget = main_gtk.upcast();
     let app_handle = app.clone();
     for_widget_and_descendants(&root_widget, &mut |widget| {
-        widget.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
+        widget.add_events(gdk::EventMask::BUTTON_PRESS_MASK | gdk::EventMask::KEY_PRESS_MASK);
         let app_clone = app_handle.clone();
         widget.connect_button_press_event(move |_w, _ev| {
             if let Some(popover) = app_clone.get_webview_window(TRAY_WINDOW_LABEL) {
@@ -7126,7 +7143,62 @@ pub fn attach_linux_main_window_outside_click_guard(app: &AppHandle) {
             }
             glib::Propagation::Proceed
         });
+
+        let app_clone = app_handle.clone();
+        widget.connect_key_press_event(move |_w, event| {
+            if event.keyval() == gdk::keys::constants::Escape
+                && dismiss_handed_back_popover_from_main(&app_clone)
+            {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
     });
+}
+
+#[cfg(target_os = "linux")]
+fn dismiss_handed_back_popover_from_main(app: &AppHandle) -> bool {
+    if !is_main_gtk_window_active(app)
+        || app
+            .try_state::<TrayState>()
+            .is_some_and(|tray| tray.is_explicit_quit_requested())
+    {
+        return false;
+    }
+    let Some((generation, attempt_ticket)) = linux_runtime_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .focus_tracker
+        .main_escape_epoch(Instant::now())
+    else {
+        return false;
+    };
+    let Some(popup) = app
+        .get_webview_window(TRAY_WINDOW_LABEL)
+        .and_then(|popover| popover.gtk_window().ok())
+    else {
+        return false;
+    };
+    if !popup.is_visible() || !popup.is_mapped() || !popup.is_layer_window() {
+        return false;
+    }
+
+    let display = popup.display();
+    let monitor_count = display.n_monitors().max(0) as usize;
+    let backend = GtkOutsideClickBackend::new(app.clone(), display);
+    let released = LINUX_OUTSIDE_CLICK_STATE.with(|cell| {
+        let covers_outside = cell.borrow().has_enabled_backdrops_for_attempt(
+            generation,
+            attempt_ticket,
+            monitor_count,
+        );
+        covers_outside && drive_release_up_to_attempt(cell, &backend, generation, attempt_ticket)
+    });
+    if released {
+        hide_popover_window_if_linux_epoch_current(app, generation, attempt_ticket);
+    }
+    released
 }
 
 #[cfg(target_os = "linux")]
@@ -8354,19 +8426,27 @@ mod tests {
         let mut tracker = WaylandLayerFocusTracker::new();
         let generation = tracker.begin_open_attempt(1, false);
         tracker.expect_initial_focus_handback();
+        assert_eq!(tracker.main_escape_epoch(now), None);
         tracker.record_initial_on_demand_request(generation, 1, now);
         let handback = tracker.deferred_focus_check(now + Duration::from_millis(250));
 
+        assert_eq!(tracker.main_escape_epoch(now), Some((generation, 1)));
         assert_eq!(
             tracker.evaluate_deferred_unfocus(handback, true, false, true),
             WaylandFocusCheckDecision::KeepOpen
         );
+        assert_eq!(tracker.main_escape_epoch(now), Some((generation, 1)));
+        tracker.on_pointer_entered();
+        tracker.on_pointer_left(false);
+        assert_eq!(tracker.main_escape_epoch(now), Some((generation, 1)));
         tracker.record_initial_on_demand_request(generation, 1, now);
         assert_eq!(
             tracker.evaluate_deferred_unfocus(handback, true, false, true),
             WaylandFocusCheckDecision::DismissPopover,
             "later losses cannot reuse the initial handback"
         );
+        tracker.on_unmapped();
+        assert_eq!(tracker.main_escape_epoch(now), None);
     }
 
     #[test]
@@ -8380,6 +8460,11 @@ mod tests {
         let handback = tracker.deferred_focus_check(now + Duration::from_millis(250));
         let late_loss = tracker
             .deferred_focus_check(now + WAYLAND_INITIAL_HANDBACK_LIMIT + Duration::from_millis(1));
+        assert_eq!(
+            tracker
+                .main_escape_epoch(now + WAYLAND_INITIAL_HANDBACK_LIMIT + Duration::from_millis(1)),
+            None
+        );
 
         assert_eq!(
             tracker
@@ -8398,6 +8483,16 @@ mod tests {
             WaylandFocusCheckDecision::DismissPopover,
             "motionless startup must still dismiss when focus didn't return to main or coverage failed"
         );
+        let mut retained = tracker.clone();
+        assert_eq!(
+            retained.evaluate_deferred_unfocus(handback, true, false, true),
+            WaylandFocusCheckDecision::KeepOpen
+        );
+        assert_eq!(
+            retained.begin_refresh_attempt(2, false, false),
+            Some(generation)
+        );
+        assert_eq!(retained.main_escape_epoch(now), None);
 
         let mut keyboard_interacted = tracker.clone();
         keyboard_interacted.on_popup_input();
