@@ -403,7 +403,13 @@ fn important_external_activity_cannot_queue_a_codex_wakeup() {
 
 #[test]
 fn external_receipt_owner_is_redacted_from_native_observer_bindings_and_wakeups() {
-    let temp = tempfile::tempdir().unwrap();
+    let builder = &mut tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let temp = builder.tempdir().unwrap();
     let database = temp.path().join("state.db");
     let mut core = Core::open(&database).unwrap();
     let external = core
