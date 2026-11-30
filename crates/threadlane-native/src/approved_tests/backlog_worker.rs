@@ -5316,10 +5316,10 @@ async fn host_effect_fence_refuses_revocation_after_host_preflight() {
             entered.notify_one();
             release.wait();
             if revoked.load(Ordering::SeqCst) {
-                Err(HostError::validation(
-                    "external_identity",
-                    "fixture scope revoked",
-                ))
+                Err(HostError::Validation {
+                    field: "external_identity".to_owned(),
+                    reason: "fixture scope revoked".to_owned(),
+                })
             } else {
                 Ok(())
             }

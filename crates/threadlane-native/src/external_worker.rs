@@ -860,10 +860,11 @@ fn worker_error(error: WorkerBacklogError) -> ErrorData {
 }
 
 fn antigravity_scope_error() -> HostError {
-    HostError::validation(
-        "external_identity",
-        "The verified Antigravity conversation is no longer available for this effect",
-    )
+    HostError::Validation {
+        field: "external_identity".to_owned(),
+        reason: "The verified Antigravity conversation is no longer available for this effect"
+            .to_owned(),
+    }
 }
 
 fn host_error(error: threadlane_host::HostError) -> ErrorData {
