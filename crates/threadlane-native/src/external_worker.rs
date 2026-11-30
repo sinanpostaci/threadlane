@@ -20,7 +20,10 @@ use threadlane::external_clients::{
 use threadlane_authority::{
     ApprovalRecord, AuthorityStore, OperatorApprovalIntentV2, OperatorApprovalPreview,
 };
-use threadlane_host::{ApprovedHostClient, TaskStateSnapshot};
+use threadlane_host::{
+    ApprovedHostClient, ApprovedHostEffectFence, ApprovedHostEffectGuard, HostError,
+    TaskStateSnapshot,
+};
 
 use crate::approved_mcp::{
     open_host_stores_with_known_dirs, ApprovedAckEventsParams, ApprovedPullEventsParams,
@@ -205,22 +208,6 @@ impl VerifiedScope {
             Self::Antigravity(_) => "antigravity-preview.json",
         }
     }
-
-    fn dispatch_admission(
-        &self,
-        plans_dir: &Path,
-        approval_id: &str,
-        task_id: &str,
-    ) -> ExternalDispatchAdmission {
-        match self {
-            Self::OpenCode(scope) => {
-                ExternalDispatchAdmission::from_opencode(plans_dir, scope, approval_id, task_id)
-            }
-            Self::Antigravity(scope) => {
-                ExternalDispatchAdmission::from_antigravity(plans_dir, scope, approval_id, task_id)
-            }
-        }
-    }
 }
 
 impl ClientAdapter {
@@ -273,6 +260,63 @@ impl ClientAdapter {
         }
     }
 
+    fn effect_fence(
+        &self,
+        scope: &VerifiedScope,
+    ) -> Result<Option<ApprovedHostEffectFence>, HostError> {
+        match (self, scope) {
+            (Self::OpenCode(_), VerifiedScope::OpenCode(_)) => Ok(None),
+            (Self::Antigravity(adapter), VerifiedScope::Antigravity(scope)) => {
+                let adapter = adapter.clone();
+                let scope = scope.clone();
+                Ok(Some(ApprovedHostEffectFence::new(move || {
+                    adapter
+                        .lock_scope(&scope)
+                        .map_err(|_| antigravity_scope_error())
+                })))
+            }
+            _ => Err(antigravity_scope_error()),
+        }
+    }
+
+    fn dispatch_admission(
+        &self,
+        scope: &VerifiedScope,
+        plans_dir: &Path,
+        approval_id: &str,
+        task_id: &str,
+    ) -> Result<ExternalDispatchAdmission, ErrorData> {
+        match scope {
+            VerifiedScope::OpenCode(scope) => Ok(ExternalDispatchAdmission::from_opencode(
+                plans_dir,
+                scope,
+                approval_id,
+                task_id,
+            )),
+            VerifiedScope::Antigravity(verified) => {
+                Ok(ExternalDispatchAdmission::from_antigravity(
+                    plans_dir,
+                    verified,
+                    approval_id,
+                    task_id,
+                    self.effect_fence(scope)
+                        .map_err(host_error)?
+                        .ok_or_else(|| host_error(antigravity_scope_error()))?,
+                ))
+            }
+        }
+    }
+
+    fn hold_effect_fence(
+        &self,
+        scope: &VerifiedScope,
+    ) -> Result<Option<ApprovedHostEffectGuard>, HostError> {
+        self.effect_fence(scope)?
+            .as_ref()
+            .map(ApprovedHostEffectFence::acquire)
+            .transpose()
+    }
+
     fn instructions(&self) -> &'static str {
         match self {
             Self::OpenCode(_) => "OpenCode Worker pilot. Use only an exact human-confirmed approval and item. Start once. Pull and acknowledge returned events explicitly. Check the original result and physical and semantic delivery independently before Done. This surface does not wake or focus an OpenCode conversation.",
@@ -293,7 +337,9 @@ pub(crate) async fn run<T: Args>(
             let (pid, session) = operator_target(target);
             let adapter = config.local_operator(pid)?;
             let scope = adapter.resolved_session(&session).await?;
-            println!("{}", serde_json::to_string(&scope)?);
+            let result = serde_json::to_string(&scope)?;
+            let _effect = adapter.hold_effect_fence(&scope)?;
+            println!("{result}");
         }
         WorkerCommand::Prepare {
             target,
@@ -324,6 +370,7 @@ pub(crate) async fn run<T: Args>(
                 scope: serde_json::to_value(&scope)?,
                 preview,
             };
+            let _effect = adapter.hold_effect_fence(&scope)?;
             let path = write_private_file_atomic(
                 &preview_dir,
                 scope.preview_name(),
@@ -374,6 +421,7 @@ pub(crate) async fn run<T: Args>(
                 return Err("External scope or authority preview changed before recording".into());
             }
             adapter.recheck(&scope).map_err(|err| err.message())?;
+            let _effect = adapter.hold_effect_fence(&scope)?;
             let recorded = authority.approve_confirmed_v2(request, &confirm_subject)?;
             println!("{}", serde_json::to_string(&recorded)?);
         }
@@ -495,14 +543,19 @@ impl WorkerMcp {
         approval_id: &str,
     ) -> Result<ApprovedHostClient, ErrorData> {
         self.authority(scope, approval_id)?;
-        self.recheck_desktop(scope)?;
-        ApprovedHostClient::new(
+        let client = ApprovedHostClient::new(
             self.authority.clone(),
             &self.sessions,
             scope.binding_id(),
             scope.authority_owner(),
         )
-        .map_err(|_| ErrorData::internal_error("approved host client unavailable", None))
+        .map_err(|_| ErrorData::internal_error("approved host client unavailable", None))?;
+        Ok(
+            match self.adapter.effect_fence(scope).map_err(host_error)? {
+                Some(fence) => client.with_effect_fence(fence),
+                None => client,
+            },
+        )
     }
 
     fn recheck(
@@ -532,21 +585,15 @@ impl WorkerMcp {
         )
     }
 
-    fn recheck_desktop(&self, scope: &VerifiedScope) -> Result<(), ErrorData> {
-        if matches!(scope, VerifiedScope::Antigravity(_)) {
-            self.adapter.recheck(scope).map_err(worker_error)?;
-        }
-        Ok(())
-    }
-
     fn output<T: Serialize>(
         &self,
         scope: &VerifiedScope,
         value: T,
     ) -> Result<CallToolResult, ErrorData> {
-        // No result escapes to a desktop bridge that changed while the host call was in flight.
-        self.recheck_desktop(scope)?;
-        output(scope, value)
+        let result = output(scope, value)?;
+        // Serialize before the final authorization cut so a superseded call releases no data.
+        let _effect = self.adapter.hold_effect_fence(scope).map_err(host_error)?;
+        Ok(result)
     }
 }
 
@@ -560,11 +607,12 @@ impl WorkerMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let scope = self.scope(&context).await?;
         let record = self.authority(&scope, &params.approval_id)?;
-        let admission = scope.dispatch_admission(
+        let admission = self.adapter.dispatch_admission(
+            &scope,
             self.authority.plans().dir(),
             &record.approval_id,
             &params.task_id,
-        );
+        )?;
         let deadline = Some(Instant::now() + self.launcher.policy().startup_timeout());
         let recheck = self.recheck(&scope);
         let outcome =
@@ -793,6 +841,13 @@ fn output<T: Serialize>(scope: &VerifiedScope, value: T) -> Result<CallToolResul
 
 fn worker_error(error: WorkerBacklogError) -> ErrorData {
     ErrorData::internal_error(error.message(), Some(json!({"code": error.code()})))
+}
+
+fn antigravity_scope_error() -> HostError {
+    HostError::validation(
+        "external_identity",
+        "The verified Antigravity conversation is no longer available for this effect",
+    )
 }
 
 fn host_error(error: threadlane_host::HostError) -> ErrorData {

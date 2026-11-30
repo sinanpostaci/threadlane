@@ -18,7 +18,7 @@ use threadlane_authority::validation::{
     validate_canonical_thread_uuid, validate_identifier, validate_sha256_hex,
 };
 use threadlane_authority::{ApprovalRecord, ApprovedTaskRecord, AuthorityError, AuthorityStore};
-use threadlane_host::{ApprovedHostClient, HostError, TaskStateSnapshot};
+use threadlane_host::{ApprovedHostClient, ApprovedHostEffectFence, HostError, TaskStateSnapshot};
 use threadlane_workflow::ToolAdapter;
 
 use crate::conversation_change::{
@@ -212,6 +212,7 @@ pub(crate) struct ExternalDispatchAdmission {
     owner: String,
     approval_id: String,
     task_id: String,
+    effect_fence: Option<ApprovedHostEffectFence>,
 }
 
 impl ExternalDispatchAdmission {
@@ -228,6 +229,7 @@ impl ExternalDispatchAdmission {
             scope.authority_owner(),
             approval_id,
             task_id,
+            None,
         )
     }
 
@@ -237,6 +239,7 @@ impl ExternalDispatchAdmission {
         scope: &threadlane::external_clients::VerifiedAntigravityScope,
         approval_id: &str,
         task_id: &str,
+        effect_fence: ApprovedHostEffectFence,
     ) -> Self {
         Self::for_verified_scope(
             plans_dir,
@@ -244,6 +247,7 @@ impl ExternalDispatchAdmission {
             scope.authority_owner(),
             approval_id,
             task_id,
+            Some(effect_fence),
         )
     }
 
@@ -254,6 +258,7 @@ impl ExternalDispatchAdmission {
         owner: &str,
         approval_id: &str,
         task_id: &str,
+        effect_fence: Option<ApprovedHostEffectFence>,
     ) -> Self {
         Self {
             plans_dir: plans_dir.to_owned(),
@@ -261,7 +266,12 @@ impl ExternalDispatchAdmission {
             owner: owner.to_owned(),
             approval_id: approval_id.to_owned(),
             task_id: task_id.to_owned(),
+            effect_fence,
         }
+    }
+
+    pub(crate) fn effect_fence(&self) -> Option<&ApprovedHostEffectFence> {
+        self.effect_fence.as_ref()
     }
 
     pub(crate) fn matches(
@@ -689,7 +699,12 @@ where
         external_admission,
         || async move {
             pre_dispatch().await?;
-            client
+            let fenced_client = external_admission
+                .and_then(ExternalDispatchAdmission::effect_fence)
+                .map(|fence| client.clone().with_effect_fence(fence.clone()));
+            fenced_client
+                .as_ref()
+                .unwrap_or(client)
                 .dispatch_task(approval_id, task_id)
                 .await
                 .map_err(GuardedDispatchError::Host)

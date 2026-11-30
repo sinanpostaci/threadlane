@@ -5273,6 +5273,83 @@ async fn worker_notice_observation_correlates_only_successful_scoped_receipts() 
     assert!(!fixture.sessions_dir.join(&approval.approval_id).exists());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_effect_fence_refuses_revocation_after_host_preflight() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+    use threadlane_host::{ApprovedHostEffectFence, HostError};
+
+    let fixture = setup_approved_mcp_fixture().await;
+    let (revision, digest) = create_published_plan(
+        &fixture,
+        "plan-external-effect-fence",
+        &fixture.binding_a,
+        default_plan_tasks("External effect fence fixture"),
+    );
+    let approval = approve_published_plan(
+        &fixture,
+        "plan-external-effect-fence",
+        revision,
+        &digest,
+        &fixture.binding_a,
+        THREAD_UUID_A,
+        vec!["task-root-agy".to_string()],
+        1_700_002_000_000,
+    );
+    let _host = start_fixture_host(&fixture, &approval.approval_id).await;
+    let client = ApprovedHostClient::new(
+        Arc::clone(&fixture.authority),
+        &fixture.sessions_dir,
+        &fixture.binding_a,
+        THREAD_UUID_A,
+    )
+    .unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(Barrier::new(2));
+    let revoked = Arc::new(AtomicBool::new(false));
+    let fence = {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        let revoked = Arc::clone(&revoked);
+        ApprovedHostEffectFence::new(move || {
+            entered.notify_one();
+            release.wait();
+            if revoked.load(Ordering::SeqCst) {
+                Err(HostError::validation(
+                    "external_identity",
+                    "fixture scope revoked",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    };
+
+    let approval_id = approval.approval_id.clone();
+    let fenced = client.clone().with_effect_fence(fence);
+    let call =
+        tokio::spawn(async move { fenced.dispatch_task(&approval_id, "task-root-agy").await });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("host preflight reached the fence");
+    revoked.store(true, Ordering::SeqCst);
+    release.wait();
+
+    let result = call
+        .await
+        .unwrap()
+        .expect_err("revocation before submission");
+    assert!(matches!(result, HostError::Validation { field, .. } if field == "external_identity"));
+    let snapshot = client
+        .get_task(&approval.approval_id, "task-root-agy")
+        .await
+        .unwrap();
+    assert_eq!(snapshot.status, TaskExecutionStatus::NotStarted);
+    assert!(snapshot.run_id.is_none() && snapshot.worker_id.is_none());
+    assert_eq!(read_invocation_count(&fixture.agy_count_file), 0);
+}
+
 #[tokio::test]
 async fn guarded_worker_backlog_start_result_complete_duplicate_stopped_and_replay() {
     let fixture = setup_approved_mcp_fixture().await;

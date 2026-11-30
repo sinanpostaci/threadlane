@@ -814,6 +814,7 @@ struct PreparedFreshLaunchPermit {
     intent_lock: HostLaunchIntentLock,
     executable: PathBuf,
     args: Vec<OsString>,
+    effect: Option<threadlane_host::ApprovedHostEffectGuard>,
 }
 
 #[derive(Debug)]
@@ -990,6 +991,7 @@ impl ApprovedHostLauncher {
                 intent_lock,
                 executable,
                 args,
+                effect: None,
             },
         ))
     }
@@ -1071,6 +1073,7 @@ impl ApprovedHostLauncher {
             async move {
                 tokio::task::spawn_blocking(move || {
                     let _intent_lock = permit.intent_lock;
+                    let _effect = permit.effect;
                     if aborted.load(Ordering::SeqCst) || Instant::now() >= startup_deadline {
                         intent.status = HostLaunchIntentStatus::Unknown;
                         intent.last_error = Some(sanitize_intent_diagnostic(
@@ -1310,6 +1313,7 @@ async fn mark_launch_intent_unknown_with_permit_best_effort(
         POST_TIMEOUT_INTENT_BOOKKEEPING_TIMEOUT,
         tokio::task::spawn_blocking(move || {
             let _intent_lock = permit.intent_lock;
+            let _effect = permit.effect;
             if intent.status != HostLaunchIntentStatus::ReconciledReady {
                 intent.status = HostLaunchIntentStatus::Unknown;
                 intent.last_error = Some(diag);
@@ -2558,6 +2562,13 @@ where
                             append_native_notice_args(&mut permit.args, notice);
                         }
 
+                        permit.effect = external_admission
+                            .and_then(
+                                crate::dispatch_guard::ExternalDispatchAdmission::effect_fence,
+                            )
+                            .map(threadlane_host::ApprovedHostEffectFence::acquire)
+                            .transpose()
+                            .map_err(|err| format_start_host_error(&trusted_binding_id, &err))?;
                         // 3. Persist the durable `Pending` launch intent off-thread bounded by
                         //    `startup_deadline` with zero process-spawn capability in the
                         //    background task, then revalidate deadline and enrollment on the live

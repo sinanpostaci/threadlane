@@ -54,7 +54,7 @@ pub use cli::{
     run_cli, run_prepare_dependencies, run_serve, HostCli, HostCommand, PrepareDependenciesArgs,
     ServeArgs,
 };
-pub use client::ApprovedHostClient;
+pub use client::{ApprovedHostClient, ApprovedHostEffectFence, ApprovedHostEffectGuard};
 pub use delivery::{
     inspect_delivery_for_verified_task, recheck_delivery_for_verified_task, DeliveryInspection,
     DeliveryKind, MAX_DELIVERY_CHANGED_PATHS, MAX_DELIVERY_CONTENT_BYTES,

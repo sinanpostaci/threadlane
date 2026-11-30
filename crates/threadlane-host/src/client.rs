@@ -179,6 +179,44 @@ impl CheckpointedSessionKind {
     }
 }
 
+type EffectFenceAcquire = dyn Fn() -> Result<ApprovedHostEffectGuard, HostError> + Send + Sync;
+
+/// Holds the trusted local authorization through an approved host effect.
+pub struct ApprovedHostEffectGuard {
+    _guard: Box<dyn Send>,
+}
+
+impl std::fmt::Debug for ApprovedHostEffectGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApprovedHostEffectGuard")
+    }
+}
+
+/// Trusted local authorization for the bounded host mutation and receipt window.
+///
+/// The returned guard lives through submission and any immediately attached host
+/// receipt. The provider's lifetime and subsequent read-only snapshots remain outside it.
+#[derive(Clone)]
+pub struct ApprovedHostEffectFence(Arc<EffectFenceAcquire>);
+
+impl ApprovedHostEffectFence {
+    /// Wraps a trusted fail-closed acquisition routine for one external scope.
+    pub fn new<G, F>(acquire: F) -> Self
+    where
+        G: Send + 'static,
+        F: Fn() -> Result<G, HostError> + Send + Sync + 'static,
+    {
+        Self(Arc::new(move || {
+            acquire().map(|guard| Box::new(guard) as Box<dyn Send>)
+        }))
+    }
+
+    /// Acquires authorization and holds the returned guard for the effect window.
+    pub fn acquire(&self) -> Result<ApprovedHostEffectGuard, HostError> {
+        (self.0)()
+    }
+}
+
 /// Authoritative caller-scoped client for dispatching approved root worker tasks, inspecting task
 /// status and bounded activity, and requesting revision-checked cancellation against a running
 /// [`crate::ApprovedHost`] session.
@@ -201,6 +239,7 @@ pub struct ApprovedHostClient {
     sessions_dir: PathBuf,
     control_binding_id: String,
     native_thread_uuid: String,
+    effect_fence: Option<ApprovedHostEffectFence>,
 }
 
 impl std::fmt::Debug for ApprovedHostClient {
@@ -270,6 +309,7 @@ impl ApprovedHostClient {
             sessions_dir: canonical_sessions_dir,
             control_binding_id,
             native_thread_uuid,
+            effect_fence: None,
         })
     }
 
@@ -302,7 +342,21 @@ impl ApprovedHostClient {
             sessions_dir: canonical_sessions_dir,
             control_binding_id,
             native_thread_uuid,
+            effect_fence: None,
         })
+    }
+
+    /// Requires the supplied trusted external scope fence for host mutations.
+    pub fn with_effect_fence(mut self, fence: ApprovedHostEffectFence) -> Self {
+        self.effect_fence = Some(fence);
+        self
+    }
+
+    fn acquire_effect_fence(&self) -> Result<Option<ApprovedHostEffectGuard>, HostError> {
+        self.effect_fence
+            .as_ref()
+            .map(ApprovedHostEffectFence::acquire)
+            .transpose()
     }
 
     /// Returns the caller's authoritative control-plane `binding_id`.
@@ -1470,6 +1524,7 @@ impl ApprovedHostClient {
             }
         };
 
+        let effect = self.acquire_effect_fence()?;
         let recorded_intent = record_task_dispatch_intent(
             &session.session_dir,
             &session.record,
@@ -1510,6 +1565,7 @@ impl ApprovedHostClient {
             receipt,
         )
         .map_err(|err| map_post_dispatch_receipt_error(&err))?;
+        drop(effect);
 
         let live_worker = match session
             .scoped_client
@@ -2706,6 +2762,7 @@ impl ApprovedHostClient {
             expected_revision,
         );
 
+        let effect = self.acquire_effect_fence()?;
         let cancelled = session
             .scoped_client
             .cancel_worker(
@@ -2715,6 +2772,7 @@ impl ApprovedHostClient {
                 reason,
             )
             .await?;
+        drop(effect);
 
         let live_worker = match session
             .scoped_client
@@ -4120,6 +4178,7 @@ impl ApprovedHostClient {
         }
 
         let session = self.verify_active_ready_session(approval_id).await?;
+        let effect = self.acquire_effect_fence()?;
         let batch = session
             .scoped_client
             .pull_events_bounded(
@@ -4128,6 +4187,7 @@ impl ApprovedHostClient {
                 APPROVED_EVENT_BATCH_MAX_BYTES,
             )
             .await?;
+        drop(effect);
 
         if batch.binding_id != session.live_binding.binding_id {
             return Err(HostError::ScopeMismatch {
@@ -4161,10 +4221,12 @@ impl ApprovedHostClient {
             &batch_id,
         );
 
+        let effect = self.acquire_effect_fence()?;
         let ack = session
             .scoped_client
             .ack_events(command_key, batch_id)
             .await?;
+        drop(effect);
 
         if ack.binding_id != session.live_binding.binding_id {
             return Err(HostError::ScopeMismatch {
