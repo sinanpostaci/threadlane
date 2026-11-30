@@ -232,7 +232,7 @@ fn app_enrollment_requires_verified_exact_observation_and_hides_external_owner()
         .unwrap();
     assert!(core.resolve_antigravity_conversation(&key).is_err());
     assert!(core.enroll_antigravity_conversation(&key).is_err());
-    assert_eq!(core.worker_receipt_owner(&binding).unwrap(), owner);
+    assert!(core.worker_receipt_owner(&binding).is_err());
     assert_eq!(
         core.get_backlog_item(&binding, &item).unwrap().title,
         "App original"

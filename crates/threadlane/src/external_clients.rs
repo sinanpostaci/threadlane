@@ -13,10 +13,13 @@ use crate::client::SupervisorClient;
 use crate::error::Error;
 
 mod antigravity;
+mod antigravity_fence;
 mod antigravity_identity;
 mod linux;
 mod opencode;
 pub use antigravity::{AntigravityAdapter, VerifiedAntigravityScope};
+pub use antigravity_fence::AntigravityScopeFence;
+pub(crate) use antigravity_fence::{drain_scope_for_revocation, ScopeFencePath};
 pub use opencode::{OpenCodeAdapter, VerifiedOpenCodeScope};
 
 pub(crate) const OPENCODE_BINDING_PATH: &str = "/v1/operator/client-conversations/opencode";

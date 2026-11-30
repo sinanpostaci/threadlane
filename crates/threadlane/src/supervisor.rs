@@ -1179,6 +1179,9 @@ async fn handle_antigravity_conversation(
     verify_bearer_auth(&headers, &state.token)?;
     let request: AntigravityBindingRequest = parse_json_body(body)?;
     let mut access = state.acquire_for_request().await?;
+    crate::external_clients::ScopeFencePath::new(&state.state_dir, &request.key)
+        .and_then(|scope| scope.check_unrevoked())
+        .map_err(antigravity_fence_error)?;
     let binding_id = if request.enroll {
         state.ensure_not_stopping()?;
         access
@@ -1221,17 +1224,34 @@ async fn handle_antigravity_observation(
             project_fingerprint,
         } => {
             state.ensure_not_stopping()?;
+            let key = threadlane_core::client_conversations::AntigravityConversationKey {
+                instance: observation.instance.clone(),
+                conversation_id: observation.conversation_id.clone(),
+                project: observation.project.clone(),
+                project_fingerprint: project_fingerprint.clone(),
+            };
+            let conflicts = access
+                .core_mut()
+                .antigravity_observation_conflicts(&key)
+                .map_err(|err| {
+                    map_core_error(&state, "Antigravity observation scope check failed", err)
+                })?;
+            if conflicts {
+                return revoke_antigravity_conversation(&state, access, &key).await;
+            }
             access
                 .core_mut()
                 .record_verified_antigravity_observation(&observation, &project_fingerprint)
                 .map(|_| AntigravityObservationResponse::Recorded)
         }
         AntigravityObservationRequest::InvalidateVerified { key } => {
-            state.ensure_not_stopping()?;
             access
                 .core_mut()
-                .invalidate_antigravity_conversation(&key)
-                .map(|_| AntigravityObservationResponse::Recorded)
+                .antigravity_observation_conflicts(&key)
+                .map_err(|err| {
+                    map_core_error(&state, "Antigravity invalidation scope check failed", err)
+                })?;
+            return revoke_antigravity_conversation(&state, access, &key).await;
         }
         AntigravityObservationRequest::List { project } => access
             .core_mut()
@@ -1240,6 +1260,71 @@ async fn handle_antigravity_observation(
     }
     .map_err(|err| map_core_error(&state, "Antigravity observation failed", err))?;
     Ok(Json(response))
+}
+
+#[cfg(target_os = "linux")]
+async fn revoke_antigravity_conversation(
+    state: &SharedState,
+    actor: CoreAccessGuard<'_>,
+    key: &threadlane_core::client_conversations::AntigravityConversationKey,
+) -> Result<
+    Json<crate::external_clients::AntigravityObservationResponse>,
+    (StatusCode, Json<ApiError>),
+> {
+    use crate::external_clients::{
+        drain_scope_for_revocation, AntigravityObservationResponse, ScopeFencePath,
+    };
+
+    state.ensure_not_stopping()?;
+    // Publish the admission refusal while the serialized Core turn is still held.
+    // Even a dropped hook response leaves this scope durably revoked.
+    let file = ScopeFencePath::new(&state.state_dir, key)
+        .and_then(|scope| scope.announce_revocation())
+        .map_err(antigravity_fence_error)?;
+    drop(actor);
+    let _exclusive = drain_scope_for_revocation(file)
+        .await
+        .map_err(antigravity_fence_error)?;
+    let mut access = state.acquire_for_request().await?;
+    state.ensure_not_stopping()?;
+    access
+        .core_mut()
+        .invalidate_antigravity_conversation(key)
+        .map_err(|err| {
+            map_core_error(state, "Antigravity conversation invalidation failed", err)
+        })?;
+    Ok(Json(AntigravityObservationResponse::Recorded))
+}
+
+#[cfg(target_os = "linux")]
+fn antigravity_fence_error(error: Error) -> (StatusCode, Json<ApiError>) {
+    (StatusCode::CONFLICT, Json(error.to_api_error()))
+}
+
+#[cfg(target_os = "linux")]
+fn lock_antigravity_binding(
+    state: &SharedState,
+    core: &Core,
+    binding_id: &str,
+) -> Result<Option<crate::external_clients::AntigravityScopeFence>, (StatusCode, Json<ApiError>)> {
+    let key = core
+        .bound_antigravity_conversation(binding_id)
+        .map_err(|err| map_core_error(state, "Antigravity binding lookup failed", err))?;
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let active = core
+        .resolve_antigravity_conversation(&key)
+        .map_err(|err| map_core_error(state, "Antigravity binding validation failed", err))?;
+    if active.as_deref() != Some(binding_id) {
+        return Err(antigravity_fence_error(Error::Transport(
+            "Antigravity Desktop conversation enrollment changed".into(),
+        )));
+    }
+    crate::external_clients::ScopeFencePath::new(&state.state_dir, &key)
+        .and_then(|scope| scope.lock_live())
+        .map(Some)
+        .map_err(antigravity_fence_error)
 }
 
 async fn handle_list_bindings(
@@ -1286,6 +1371,8 @@ async fn handle_scoped_command(
 
     let response = {
         let mut access = state.acquire_for_request().await?;
+        #[cfg(target_os = "linux")]
+        let _scope_fence = lock_antigravity_binding(&state, access.core_mut(), &binding_id)?;
         if req.is_mutating() {
             state.ensure_not_stopping()?;
         }
@@ -1620,6 +1707,8 @@ async fn handle_operator_worker_backlog(
     let now = current_time_ms();
 
     let mut access = state.acquire_for_request().await?;
+    #[cfg(target_os = "linux")]
+    let _scope_fence = lock_antigravity_binding(&state, access.core_mut(), req.binding_id())?;
     if req.is_mutating() {
         state.ensure_not_stopping()?;
     }

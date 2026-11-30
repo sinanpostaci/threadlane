@@ -16,6 +16,7 @@ use threadlane_core::client_conversations::{
     AntigravityHookEvent, AntigravityObservation,
 };
 
+use super::antigravity_fence::{AntigravityScopeFence, ScopeFencePath, StateGeneration};
 use super::antigravity_identity::{self, AppProof, ProjectPin, APP_VERSION};
 use super::linux::Process;
 use super::{
@@ -263,6 +264,8 @@ pub struct VerifiedAntigravityScope {
     authority_owner: String,
     #[serde(skip)]
     source: Arc<AntigravitySource>,
+    #[serde(skip)]
+    generation: Arc<StateGeneration>,
 }
 
 impl VerifiedAntigravityScope {
@@ -315,12 +318,33 @@ impl AntigravityAdapter {
         self.source.project.recheck()
     }
 
-    /// Rechecks a scope derived by this adapter and its current local process proof.
+    /// Rechecks the live App, exact durable binding store, and absence of scope revocation.
     pub fn recheck_scope(&self, scope: &VerifiedAntigravityScope) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.source, &scope.source) {
             return Err(antigravity_identity::unverified());
         }
-        self.recheck_local_process()
+        self.recheck_local_process()?;
+        scope.generation.recheck()?;
+        self.scope_fence_path(&scope.key)?.check_unrevoked()
+    }
+
+    /// Admits one bounded external effect or output release ahead of competing revocation.
+    pub fn lock_scope(
+        &self,
+        scope: &VerifiedAntigravityScope,
+    ) -> Result<AntigravityScopeFence, Error> {
+        self.recheck_scope(scope)?;
+        let fence = self.scope_fence_path(&scope.key)?.lock_live()?;
+        self.recheck_scope(scope)?;
+        Ok(fence)
+    }
+
+    fn scope_fence_path(&self, key: &AntigravityConversationKey) -> Result<ScopeFencePath, Error> {
+        let directory = self
+            .control
+            .state_dir()
+            .ok_or_else(antigravity_identity::unverified)?;
+        ScopeFencePath::new(directory, key)
     }
 
     /// Resolves the host-supplied original conversation metadata for this individual MCP call.
@@ -356,6 +380,11 @@ impl AntigravityAdapter {
             return Err(antigravity_identity::unverified());
         }
         self.recheck_local_process()?;
+        let directory = self
+            .control
+            .state_dir()
+            .ok_or_else(antigravity_identity::unverified)?;
+        let generation = Arc::new(StateGeneration::capture(directory)?);
         let key = AntigravityConversationKey {
             instance: self.source.proof.instance().to_owned(),
             conversation_id: conversation.to_owned(),
@@ -369,18 +398,20 @@ impl AntigravityAdapter {
                 enroll,
             })
             .await?;
-        self.recheck_local_process()?;
         let binding_id = response.binding_id.ok_or_else(|| {
             Error::Transport("verified Antigravity App conversation is not enrolled".into())
         })?;
         let authority_owner = external_execution_owner(&binding_id)
             .map_err(|_| antigravity_identity::unverified())?;
-        Ok(VerifiedAntigravityScope {
+        let scope = VerifiedAntigravityScope {
             key,
             binding_id,
             authority_owner,
             source: self.source.clone(),
-        })
+            generation,
+        };
+        self.recheck_scope(&scope)?;
+        Ok(scope)
     }
 }
 
@@ -440,6 +471,7 @@ impl AntigravityMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let scope = self.adapter.resolve_mcp_call(&context.meta).await?;
+        let _fence = self.adapter.lock_scope(&scope).map_err(mcp_error)?;
         Ok(CallToolResult::structured(json!({
             "client": "antigravity_desktop",
             "app_version": APP_VERSION,
@@ -479,7 +511,7 @@ impl AntigravityMcp {
             .list_backlog_items(params.cursor, params.limit)
             .await
             .map_err(mcp_error)?;
-        self.adapter.recheck_scope(&scope).map_err(mcp_error)?;
+        let _fence = self.adapter.lock_scope(&scope).map_err(mcp_error)?;
         Ok(CallToolResult::structured(json!({
             "untrusted_data": true,
             "binding_id": scope.binding_id(),
@@ -511,7 +543,7 @@ impl AntigravityMcp {
             .get_backlog_item(params.item_id)
             .await
             .map_err(mcp_error)?;
-        self.adapter.recheck_scope(&scope).map_err(mcp_error)?;
+        let _fence = self.adapter.lock_scope(&scope).map_err(mcp_error)?;
         Ok(CallToolResult::structured(json!({
             "untrusted_data": true,
             "binding_id": scope.binding_id(),
@@ -680,6 +712,7 @@ mod tests {
         }
 
         let enrolled = adapter.binding(CONVERSATION_A, false).await.unwrap();
+        let admitted = adapter.lock_scope(&enrolled).unwrap();
         let post_change = verified_hook_request(
             HookInput {
                 conversation_id: CONVERSATION_A.into(),
@@ -693,17 +726,38 @@ mod tests {
             200,
         )
         .unwrap();
-        adapter
+        let blocked_invalidation = adapter.control.antigravity_observation(&post_change).await;
+        assert!(blocked_invalidation
+            .unwrap_err()
+            .to_string()
+            .contains("scope is revoked or busy"));
+        assert!(adapter.recheck_scope(&enrolled).is_err());
+        assert!(adapter.lock_scope(&enrolled).is_err());
+        let pending = adapter
             .control
-            .antigravity_observation(&post_change)
-            .await
-            .unwrap();
+            .worker_backlog_operator_attested(&crate::OperatorWorkerBacklogRequest::GetExecution {
+                binding_id: enrolled.binding_id().into(),
+                thread_uuid: enrolled.authority_owner().into(),
+                item_id: "item_unknown".into(),
+                execution_ref: "execution_unknown".into(),
+            })
+            .await;
+        assert!(pending
+            .unwrap_err()
+            .to_string()
+            .contains("scope is revoked or busy"));
         send_frame(
             &mut write,
             call(8, json!({(CONVERSATION_META): CONVERSATION_A}), json!({})),
         )
         .await;
         assert_refused(&read_frame(&mut read).await);
+        drop(admitted);
+        adapter
+            .control
+            .antigravity_observation(&post_change)
+            .await
+            .unwrap();
 
         child.kill().unwrap();
         child.wait().unwrap();

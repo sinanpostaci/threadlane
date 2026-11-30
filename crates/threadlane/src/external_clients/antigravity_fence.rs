@@ -1,0 +1,184 @@
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use fs2::FileExt;
+use sha2::{Digest, Sha256};
+use threadlane_core::client_conversations::{
+    valid_antigravity_conversation, AntigravityConversationKey,
+};
+
+use super::antigravity_identity::unverified;
+use crate::descriptor::{validate_lazy_state_dir, DATABASE_FILENAME};
+use crate::error::Error;
+
+const MAX_REVOCATION_DRAIN: Duration = Duration::from_millis(400);
+
+/// Keeps an admitted Antigravity effect ordered before competing scope revocation.
+///
+/// Hold it only across the immediate external operation. A supervisor RPC can
+/// acquire its own short-lived fence during its serialized Core turn.
+pub struct AntigravityScopeFence {
+    _file: File,
+}
+
+pub(crate) struct ScopeFencePath {
+    directory: PathBuf,
+    file: PathBuf,
+}
+
+impl ScopeFencePath {
+    pub(crate) fn new(state_dir: &Path, key: &AntigravityConversationKey) -> Result<Self, Error> {
+        if key.instance.len() != 64
+            || !key
+                .instance
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !valid_antigravity_conversation(&key.conversation_id)
+        {
+            return Err(unverified());
+        }
+        let directory = validate_lazy_state_dir(state_dir)?;
+        verify_private_directory(&directory)?;
+        let mut digest = Sha256::new();
+        digest.update(b"threadlane:antigravity-scope-fence:v1\0");
+        digest.update(key.instance.as_bytes());
+        digest.update(key.conversation_id.as_bytes());
+        let file = directory.join(format!(".antigravity-scope-{:x}.lock", digest.finalize()));
+        Ok(Self { directory, file })
+    }
+
+    pub(crate) fn check_unrevoked(&self) -> Result<(), Error> {
+        match fs::symlink_metadata(&self.file) {
+            Ok(metadata) => check_unrevoked(&metadata),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(unverified()),
+        }
+    }
+
+    pub(crate) fn lock_live(&self) -> Result<AntigravityScopeFence, Error> {
+        let file = self.open()?;
+        FileExt::try_lock_shared(&file).map_err(|_| scope_unavailable())?;
+        check_unrevoked(&file.metadata().map_err(|_| unverified())?)?;
+        Ok(AntigravityScopeFence { _file: file })
+    }
+
+    /// Announces revocation before draining already admitted shared effects.
+    pub(crate) fn announce_revocation(&self) -> Result<File, Error> {
+        let file = self.open()?;
+        // A nonempty lock file is a permanent fail-closed revocation flag.
+        file.set_len(1).map_err(|_| unverified())?;
+        file.sync_all().map_err(|_| unverified())?;
+        File::open(&self.directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| unverified())?;
+        Ok(file)
+    }
+
+    fn open(&self) -> Result<File, Error> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(&self.file)
+            .map_err(|_| unverified())?;
+        verify_private_file(&file.metadata().map_err(|_| unverified())?)?;
+        Ok(file)
+    }
+}
+
+pub(crate) async fn drain_scope_for_revocation(file: File) -> Result<AntigravityScopeFence, Error> {
+    tokio::time::timeout(MAX_REVOCATION_DRAIN, async move {
+        loop {
+            match FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(AntigravityScopeFence { _file: file }),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(_) => return Err(unverified()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| scope_unavailable())?
+}
+
+pub(super) struct StateGeneration {
+    directory: PathBuf,
+    directory_id: (u64, u64),
+    database_id: (u64, u64),
+}
+
+impl StateGeneration {
+    pub(super) fn capture(state_dir: &Path) -> Result<Self, Error> {
+        let directory = validate_lazy_state_dir(state_dir)?;
+        let (directory_id, database_id) = state_generation_ids(&directory)?;
+        Ok(Self {
+            directory,
+            directory_id,
+            database_id,
+        })
+    }
+
+    pub(super) fn recheck(&self) -> Result<(), Error> {
+        let directory = validate_lazy_state_dir(&self.directory)?;
+        if state_generation_ids(&directory)? != (self.directory_id, self.database_id) {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+}
+
+type StateGenerationIds = ((u64, u64), (u64, u64));
+
+fn state_generation_ids(directory: &Path) -> Result<StateGenerationIds, Error> {
+    let directory_metadata = verify_private_directory(directory)?;
+    let database =
+        fs::symlink_metadata(directory.join(DATABASE_FILENAME)).map_err(|_| unverified())?;
+    verify_private_file(&database)?;
+    Ok((
+        (directory_metadata.dev(), directory_metadata.ino()),
+        (database.dev(), database.ino()),
+    ))
+}
+
+fn verify_private_directory(path: &Path) -> Result<Metadata, Error> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| unverified())?;
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(unverified());
+    }
+    Ok(metadata)
+}
+
+fn verify_private_file(metadata: &Metadata) -> Result<(), Error> {
+    if !metadata.is_file()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(unverified());
+    }
+    Ok(())
+}
+
+fn check_unrevoked(metadata: &Metadata) -> Result<(), Error> {
+    verify_private_file(metadata)?;
+    if metadata.len() != 0 {
+        return Err(scope_unavailable());
+    }
+    Ok(())
+}
+
+fn scope_unavailable() -> Error {
+    Error::Transport("Antigravity Desktop conversation scope is revoked or busy".into())
+}

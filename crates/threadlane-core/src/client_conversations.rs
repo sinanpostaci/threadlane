@@ -252,6 +252,51 @@ impl Core {
         Ok(())
     }
 
+    /// Returns the stored Antigravity key for a binding, including revoked history.
+    pub fn bound_antigravity_conversation(
+        &self,
+        binding_id: &str,
+    ) -> Result<Option<AntigravityConversationKey>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT instance, conversation_id, project, project_fingerprint
+             FROM antigravity_app_conversation_v1 WHERE binding_id = ?1",
+                [binding_id],
+                |row| {
+                    Ok(AntigravityConversationKey {
+                        instance: row.get(0)?,
+                        conversation_id: row.get(1)?,
+                        project: row.get(2)?,
+                        project_fingerprint: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Whether a verified App observation witnesses a conflicting project for this instance.
+    pub fn antigravity_observation_conflicts(
+        &self,
+        key: &AntigravityConversationKey,
+    ) -> Result<bool, CoreError> {
+        validate_antigravity_key(key)?;
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM antigravity_app_conversation_v1
+                WHERE instance = ?1 AND conversation_id = ?2
+                  AND (project != ?3 OR project_fingerprint != ?4)
+             )",
+            params![
+                key.instance,
+                key.conversation_id,
+                key.project,
+                key.project_fingerprint
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Resolves the existing canonical identity used by the trusted Worker receipt protocol.
     ///
     /// External conversations have a separate internal UUID while the binding's native
@@ -259,15 +304,15 @@ impl Core {
     pub fn worker_receipt_owner(&self, binding_id: &str) -> Result<String, CoreError> {
         let binding = self.get_binding(binding_id)?;
         if binding.thread_uuid == format!("{EXTERNAL_THREAD_PREFIX}{binding_id}") {
-            let mapped: bool = self.conn.query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM client_conversation_bindings_v1 WHERE binding_id = ?1
-                    UNION ALL
-                    SELECT 1 FROM antigravity_app_conversation_v1 WHERE binding_id = ?1
-                 )",
-                [binding_id],
-                |row| row.get(0),
-            )?;
+            let mapped = if let Some(key) = self.bound_antigravity_conversation(binding_id)? {
+                self.resolve_antigravity_conversation(&key)?.as_deref() == Some(binding_id)
+            } else {
+                self.conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM client_conversation_bindings_v1 WHERE binding_id = ?1)",
+                    [binding_id],
+                    |row| row.get(0),
+                )?
+            };
             if !mapped {
                 return Err(invalid(
                     "binding_id",
