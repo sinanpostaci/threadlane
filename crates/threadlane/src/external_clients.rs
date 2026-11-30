@@ -5,19 +5,25 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
-use threadlane_core::client_conversations::{AntigravityObservation, OpenCodeConversationKey};
+use threadlane_core::client_conversations::{
+    AntigravityConversationKey, AntigravityObservation, OpenCodeConversationKey,
+};
 
 use crate::client::SupervisorClient;
 use crate::error::Error;
 
 mod antigravity;
+mod antigravity_identity;
 mod linux;
 mod opencode;
+pub use antigravity::{AntigravityAdapter, VerifiedAntigravityScope};
 pub use opencode::{OpenCodeAdapter, VerifiedOpenCodeScope};
 
 pub(crate) const OPENCODE_BINDING_PATH: &str = "/v1/operator/client-conversations/opencode";
 pub(crate) const ANTIGRAVITY_OBSERVATION_PATH: &str =
     "/v1/operator/client-conversations/antigravity";
+pub(crate) const ANTIGRAVITY_BINDING_PATH: &str =
+    "/v1/operator/client-conversations/antigravity-binding";
 
 /// Commands for explicitly selected prototype integrations with external chat clients.
 #[derive(Debug, Subcommand)]
@@ -40,6 +46,24 @@ pub enum ExternalClientCommand {
         #[command(flatten)]
         scope: OpenCodeScope,
     },
+    /// Enroll one observed conversation from the pinned live Antigravity Desktop instance.
+    AntigravityEnroll {
+        /// PID of the exact running Antigravity Desktop App.
+        #[arg(long)]
+        app_pid: u32,
+        /// Exact conversation UUID observed by the verified App hook.
+        #[arg(long)]
+        conversation: String,
+        /// Fixed App executable and project selection.
+        #[command(flatten)]
+        scope: AntigravityScope,
+    },
+    /// Serve read-only tools to the pinned Antigravity Desktop backend over stdio.
+    AntigravityMcp {
+        /// Fixed App executable and project selection.
+        #[command(flatten)]
+        scope: AntigravityScope,
+    },
     /// Record a bounded passive Antigravity App hook event from stdin.
     AntigravityHook {
         /// Private state directory of the running Threadlane supervisor.
@@ -54,6 +78,9 @@ pub enum ExternalClientCommand {
         /// Hook type declared at installation in the isolated workspace.
         #[arg(long)]
         event: AntigravityEvent,
+        /// Enable enrollment evidence for a qualified hook launched with shell exec.
+        #[arg(long)]
+        verified_app: bool,
     },
     /// Read recent passive Antigravity App observations for one canonical project.
     AntigravityObservations {
@@ -93,6 +120,27 @@ impl OpenCodeScope {
     }
 }
 
+/// Fixed Antigravity Desktop bundle and workspace for the external conversation adapter.
+#[derive(Debug, Args)]
+pub struct AntigravityScope {
+    /// Private state directory of the running Threadlane supervisor.
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Exact executable of the pinned App process, excluding its launcher wrapper.
+    #[arg(long)]
+    app_executable: PathBuf,
+    /// Single canonical directory authorized for this adapter.
+    #[arg(long)]
+    project: PathBuf,
+}
+
+impl AntigravityScope {
+    /// Private Threadlane supervisor state directory selected by the operator.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+}
+
 /// Antigravity App hook types supported by passive capture.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum AntigravityEvent {
@@ -118,10 +166,34 @@ pub(crate) struct OpenCodeBindingResponse {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AntigravityBindingRequest {
+    pub(crate) key: AntigravityConversationKey,
+    pub(crate) enroll: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AntigravityBindingResponse {
+    pub(crate) binding_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AntigravityObservationRequest {
-    Record { observation: AntigravityObservation },
-    List { project: String },
+    Record {
+        observation: AntigravityObservation,
+    },
+    RecordVerified {
+        observation: AntigravityObservation,
+        project_fingerprint: String,
+    },
+    InvalidateVerified {
+        key: AntigravityConversationKey,
+    },
+    List {
+        project: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -145,15 +217,32 @@ pub(crate) async fn run(command: ExternalClientCommand) -> Result<(), Error> {
         ExternalClientCommand::OpencodeMcp { scope } => {
             opencode::serve_stdio(scope).await?;
         }
+        ExternalClientCommand::AntigravityEnroll {
+            app_pid,
+            conversation,
+            scope,
+        } => {
+            antigravity::enroll(scope, app_pid, &conversation).await?;
+        }
+        ExternalClientCommand::AntigravityMcp { scope } => {
+            antigravity::serve_stdio(scope).await?;
+        }
         ExternalClientCommand::AntigravityHook {
             state_dir,
             app_executable,
             project,
             event,
+            verified_app,
         } => {
             // On an observation miss, stdout still returns the hook's neutral response.
-            let recorded =
-                antigravity::record_hook(&state_dir, &app_executable, &project, event).await;
+            let recorded = antigravity::record_hook(
+                &state_dir,
+                &app_executable,
+                &project,
+                event,
+                verified_app,
+            )
+            .await;
             match event {
                 AntigravityEvent::Stop => println!(r#"{{"decision":""}}"#),
                 _ => println!("{{}}"),

@@ -1,6 +1,6 @@
 use threadlane_core::client_conversations::{
-    external_execution_owner, is_external_execution_owner, AntigravityHookEvent,
-    AntigravityObservation, OpenCodeConversationKey,
+    external_execution_owner, is_external_execution_owner, AntigravityConversationKey,
+    AntigravityHookEvent, AntigravityObservation, OpenCodeConversationKey,
 };
 use threadlane_core::{
     BacklogItemKind, Command, Core, NewBacklogItem, WakeupStatus, WorkerBacklogAuthority,
@@ -148,6 +148,95 @@ fn app_observations_ignore_late_and_duplicate_events_and_cannot_create_bindings(
     assert!(core.record_antigravity_observation(&observation).unwrap());
     assert_eq!(core.antigravity_observations("/project").unwrap().len(), 2);
     assert!(core.list_bindings().unwrap().is_empty());
+}
+
+#[test]
+fn app_enrollment_requires_verified_exact_observation_and_hides_external_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("control.sqlite");
+    let mut core = Core::open(&database).unwrap();
+    let key = AntigravityConversationKey {
+        instance: "a".repeat(64),
+        conversation_id: AGY.into(),
+        project: "/project".into(),
+        project_fingerprint: "0".repeat(64),
+    };
+    let observation = AntigravityObservation {
+        instance: key.instance.clone(),
+        conversation_id: key.conversation_id.clone(),
+        project: key.project.clone(),
+        process_ticks: 7,
+        observed_at_ms: 100,
+        event: AntigravityHookEvent::SessionStart,
+    };
+    assert!(core.record_antigravity_observation(&observation).unwrap());
+    assert!(core.enroll_antigravity_conversation(&key).is_err());
+    assert!(core.resolve_antigravity_conversation(&key).is_err());
+    core.record_verified_antigravity_observation(&observation, &key.project_fingerprint)
+        .unwrap();
+    assert_eq!(core.resolve_antigravity_conversation(&key).unwrap(), None);
+    let binding = core.enroll_antigravity_conversation(&key).unwrap();
+    assert_eq!(core.enroll_antigravity_conversation(&key).unwrap(), binding);
+    let owner = core.worker_receipt_owner(&binding).unwrap();
+    assert_eq!(owner, external_execution_owner(&binding).unwrap());
+    assert!(is_external_execution_owner(&owner));
+    assert!(core.list_bindings().unwrap().is_empty());
+
+    let sibling = AntigravityConversationKey {
+        conversation_id: CODEX.into(),
+        ..key.clone()
+    };
+    core.record_verified_antigravity_observation(
+        &AntigravityObservation {
+            conversation_id: sibling.conversation_id.clone(),
+            ..observation.clone()
+        },
+        &sibling.project_fingerprint,
+    )
+    .unwrap();
+    let sibling_binding = core.enroll_antigravity_conversation(&sibling).unwrap();
+    assert_ne!(binding, sibling_binding);
+    let item = put_item(&mut core, &binding, "App original");
+    assert!(core.get_backlog_item(&sibling_binding, &item).is_err());
+
+    for foreign in [
+        AntigravityConversationKey {
+            project: "/other".into(),
+            ..key.clone()
+        },
+        AntigravityConversationKey {
+            project_fingerprint: "1".repeat(64),
+            ..key.clone()
+        },
+        AntigravityConversationKey {
+            instance: "b".repeat(64),
+            ..key.clone()
+        },
+        AntigravityConversationKey {
+            conversation_id: AGY.to_uppercase(),
+            ..key.clone()
+        },
+    ] {
+        assert!(core.resolve_antigravity_conversation(&foreign).is_err());
+        assert!(core.enroll_antigravity_conversation(&foreign).is_err());
+    }
+    drop(core);
+
+    let mut core = Core::open(&database).unwrap();
+    assert_eq!(
+        core.resolve_antigravity_conversation(&key).unwrap(),
+        Some(binding.clone())
+    );
+    core.invalidate_antigravity_conversation(&key).unwrap();
+    core.record_verified_antigravity_observation(&observation, &key.project_fingerprint)
+        .unwrap();
+    assert!(core.resolve_antigravity_conversation(&key).is_err());
+    assert!(core.enroll_antigravity_conversation(&key).is_err());
+    assert_eq!(core.worker_receipt_owner(&binding).unwrap(), owner);
+    assert_eq!(
+        core.get_backlog_item(&binding, &item).unwrap().title,
+        "App original"
+    );
 }
 
 #[test]

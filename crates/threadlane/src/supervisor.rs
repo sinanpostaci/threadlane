@@ -983,6 +983,10 @@ fn build_router(state: Arc<SharedState>) -> Router {
         .route(
             crate::external_clients::ANTIGRAVITY_OBSERVATION_PATH,
             post(handle_antigravity_observation),
+        )
+        .route(
+            crate::external_clients::ANTIGRAVITY_BINDING_PATH,
+            post(handle_antigravity_conversation),
         );
     router
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
@@ -1164,6 +1168,33 @@ async fn handle_opencode_conversation(
 }
 
 #[cfg(target_os = "linux")]
+async fn handle_antigravity_conversation(
+    State(state): State<Arc<SharedState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<crate::external_clients::AntigravityBindingResponse>, (StatusCode, Json<ApiError>)>
+{
+    use crate::external_clients::{AntigravityBindingRequest, AntigravityBindingResponse};
+
+    verify_bearer_auth(&headers, &state.token)?;
+    let request: AntigravityBindingRequest = parse_json_body(body)?;
+    let mut access = state.acquire_for_request().await?;
+    let binding_id = if request.enroll {
+        state.ensure_not_stopping()?;
+        access
+            .core_mut()
+            .enroll_antigravity_conversation(&request.key)
+            .map(Some)
+    } else {
+        access
+            .core_mut()
+            .resolve_antigravity_conversation(&request.key)
+    }
+    .map_err(|err| map_core_error(&state, "Antigravity conversation resolution failed", err))?;
+    Ok(Json(AntigravityBindingResponse { binding_id }))
+}
+
+#[cfg(target_os = "linux")]
 async fn handle_antigravity_observation(
     State(state): State<Arc<SharedState>>,
     headers: HeaderMap,
@@ -1183,6 +1214,23 @@ async fn handle_antigravity_observation(
             access
                 .core_mut()
                 .record_antigravity_observation(&observation)
+                .map(|_| AntigravityObservationResponse::Recorded)
+        }
+        AntigravityObservationRequest::RecordVerified {
+            observation,
+            project_fingerprint,
+        } => {
+            state.ensure_not_stopping()?;
+            access
+                .core_mut()
+                .record_verified_antigravity_observation(&observation, &project_fingerprint)
+                .map(|_| AntigravityObservationResponse::Recorded)
+        }
+        AntigravityObservationRequest::InvalidateVerified { key } => {
+            state.ensure_not_stopping()?;
+            access
+                .core_mut()
+                .invalidate_antigravity_conversation(&key)
                 .map(|_| AntigravityObservationResponse::Recorded)
         }
         AntigravityObservationRequest::List { project } => access

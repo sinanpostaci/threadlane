@@ -19,6 +19,20 @@ pub struct OpenCodeConversationKey {
     pub project: String,
 }
 
+/// Exact conversation and workspace in one verified Antigravity Desktop process instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityConversationKey {
+    /// Digest of the live App and its native backend processes in the current boot.
+    pub instance: String,
+    /// Canonical Antigravity root conversation UUID from the App.
+    pub conversation_id: String,
+    /// Canonical absolute project directory witnessed by an authenticated App hook.
+    pub project: String,
+    /// Digest of the observed directory's kernel filesystem identity.
+    pub project_fingerprint: String,
+}
+
 /// Identity for a bounded Antigravity App hook observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,7 +90,16 @@ pub(crate) fn init_client_conversation_schema(tx: &Transaction<'_>) -> Result<()
             PRIMARY KEY (instance, conversation_id)
          );
          CREATE INDEX IF NOT EXISTS idx_antigravity_hook_observation_project_v1
-            ON antigravity_hook_observation_v1 (project, observed_at_ms DESC);",
+            ON antigravity_hook_observation_v1 (project, observed_at_ms DESC);
+         CREATE TABLE IF NOT EXISTS antigravity_app_conversation_v1 (
+            instance TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            project_fingerprint TEXT NOT NULL,
+            invalidated INTEGER NOT NULL CHECK (invalidated IN (0, 1)),
+            binding_id TEXT UNIQUE REFERENCES bindings(binding_id),
+            PRIMARY KEY (instance, conversation_id)
+         );",
     )?;
     Ok(())
 }
@@ -105,19 +128,7 @@ impl Core {
         if let Some(binding_id) = find_opencode_binding(&tx, key)? {
             return Ok(binding_id);
         }
-        let binding_id = generate_id("bnd");
-        let sentinel = format!("{EXTERNAL_THREAD_PREFIX}{binding_id}");
-        tx.execute(
-            "INSERT INTO bindings (binding_id, thread_uuid, label) VALUES (?1, ?2, 'OpenCode')",
-            params![binding_id, sentinel],
-        )?;
-        tx.execute(
-            "INSERT INTO wakeups (
-                binding_id, thread_uuid, status, latest_important_seq, covered_up_to_seq,
-                coalesced_count, attempt_count
-             ) VALUES (?1, ?2, 'idle', 0, 0, 0, 0)",
-            params![binding_id, sentinel],
-        )?;
+        let binding_id = create_external_binding(&tx, "OpenCode")?;
         tx.execute(
             "INSERT INTO client_conversation_bindings_v1 (
                 client_kind, instance, conversation_id, project, binding_id
@@ -128,15 +139,96 @@ impl Core {
         Ok(binding_id)
     }
 
+    /// Enrolls one exact workspace witnessed through the verified App hook route.
+    pub fn enroll_antigravity_conversation(
+        &mut self,
+        key: &AntigravityConversationKey,
+    ) -> Result<String, CoreError> {
+        validate_antigravity_key(key)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(binding_id) = verified_antigravity_binding(&tx, key)? {
+            return Ok(binding_id);
+        }
+        let binding_id = create_external_binding(&tx, "Antigravity Desktop")?;
+        tx.execute(
+            "UPDATE antigravity_app_conversation_v1 SET binding_id = ?3
+             WHERE instance = ?1 AND conversation_id = ?2",
+            params![key.instance, key.conversation_id, binding_id],
+        )?;
+        tx.commit()?;
+        Ok(binding_id)
+    }
+
+    /// Resolves an exact enrolled scope after the adapter rechecks the live App instance.
+    pub fn resolve_antigravity_conversation(
+        &self,
+        key: &AntigravityConversationKey,
+    ) -> Result<Option<String>, CoreError> {
+        validate_antigravity_key(key)?;
+        verified_antigravity_binding(&self.conn, key)
+    }
+
+    /// Stores one hook observation after verification by the pinned App capture route.
+    pub fn record_verified_antigravity_observation(
+        &mut self,
+        observation: &AntigravityObservation,
+        project_fingerprint: &str,
+    ) -> Result<(), CoreError> {
+        validate_antigravity_observation(observation)?;
+        validate_digest("project_fingerprint", project_fingerprint)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO antigravity_app_conversation_v1
+                (instance, conversation_id, project, project_fingerprint, invalidated)
+             VALUES (?1, ?2, ?3, ?4, 0)
+             ON CONFLICT (instance, conversation_id) DO UPDATE SET invalidated = 1
+             WHERE project != excluded.project OR project_fingerprint != excluded.project_fingerprint",
+            params![observation.instance, observation.conversation_id, observation.project, project_fingerprint],
+        )?;
+        record_antigravity_observation_tx(&tx, observation)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Invalidates the instance's conversation when an authenticated hook witnesses a
+    /// different or ambiguous workspace. Further hooks cannot revive the scope.
+    pub fn invalidate_antigravity_conversation(
+        &mut self,
+        key: &AntigravityConversationKey,
+    ) -> Result<(), CoreError> {
+        validate_antigravity_key(key)?;
+        self.conn.execute(
+            "INSERT INTO antigravity_app_conversation_v1
+                (instance, conversation_id, project, project_fingerprint, invalidated)
+             VALUES (?1, ?2, ?3, ?4, 1)
+             ON CONFLICT (instance, conversation_id) DO UPDATE SET invalidated = 1",
+            params![
+                key.instance,
+                key.conversation_id,
+                key.project,
+                key.project_fingerprint
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Resolves the existing canonical identity used by the trusted Worker receipt protocol.
     ///
-    /// OpenCode has a separate internal UUID; the binding's native thread column retains its
-    /// sentinel. This lookup grants no authority to the caller.
+    /// External conversations have a separate internal UUID while the binding's native
+    /// thread column retains its sentinel. This lookup grants no authority to the caller.
     pub fn worker_receipt_owner(&self, binding_id: &str) -> Result<String, CoreError> {
         let binding = self.get_binding(binding_id)?;
         if binding.thread_uuid == format!("{EXTERNAL_THREAD_PREFIX}{binding_id}") {
             let mapped: bool = self.conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM client_conversation_bindings_v1 WHERE binding_id = ?1)",
+                "SELECT EXISTS (
+                    SELECT 1 FROM client_conversation_bindings_v1 WHERE binding_id = ?1
+                    UNION ALL
+                    SELECT 1 FROM antigravity_app_conversation_v1 WHERE binding_id = ?1
+                 )",
                 [binding_id],
                 |row| row.get(0),
             )?;
@@ -185,75 +277,121 @@ impl Core {
         &mut self,
         observation: &AntigravityObservation,
     ) -> Result<bool, CoreError> {
-        validate_instance(&observation.instance)?;
-        validate_project(&observation.project)?;
-        let id = uuid::Uuid::parse_str(&observation.conversation_id)
-            .map_err(|_| invalid("conversation_id", "expected a canonical non-nil UUID"))?;
-        if id.is_nil() || id.to_string() != observation.conversation_id {
-            return Err(invalid(
-                "conversation_id",
-                "expected a canonical non-nil UUID",
-            ));
-        }
-        if observation.event == AntigravityHookEvent::AmbiguousSameTick {
-            return Err(invalid("event", "expected an App hook event"));
-        }
+        validate_antigravity_observation(observation)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous = tx
-            .query_row(
-                "SELECT project, process_ticks, observed_at_ms, event
+        let recorded = record_antigravity_observation_tx(&tx, observation)?;
+        tx.commit()?;
+        Ok(recorded)
+    }
+}
+
+fn create_external_binding(tx: &Transaction<'_>, label: &str) -> Result<String, CoreError> {
+    let binding_id = generate_id("bnd");
+    let sentinel = format!("{EXTERNAL_THREAD_PREFIX}{binding_id}");
+    tx.execute(
+        "INSERT INTO bindings (binding_id, thread_uuid, label) VALUES (?1, ?2, ?3)",
+        params![binding_id, sentinel, label],
+    )?;
+    tx.execute(
+        "INSERT INTO wakeups (
+            binding_id, thread_uuid, status, latest_important_seq, covered_up_to_seq,
+            coalesced_count, attempt_count
+         ) VALUES (?1, ?2, 'idle', 0, 0, 0, 0)",
+        params![binding_id, sentinel],
+    )?;
+    Ok(binding_id)
+}
+
+fn verified_antigravity_binding(
+    conn: &rusqlite::Connection,
+    key: &AntigravityConversationKey,
+) -> Result<Option<String>, CoreError> {
+    let row = conn
+        .query_row(
+            "SELECT project, project_fingerprint, invalidated, binding_id
+             FROM antigravity_app_conversation_v1
+             WHERE instance = ?1 AND conversation_id = ?2",
+            params![key.instance, key.conversation_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        Some((project, fingerprint, false, binding_id))
+            if project == key.project && fingerprint == key.project_fingerprint =>
+        {
+            Ok(binding_id)
+        }
+        _ => Err(invalid(
+            "conversation_id",
+            "no verified Antigravity App hook observation for this instance and project",
+        )),
+    }
+}
+
+fn record_antigravity_observation_tx(
+    tx: &Transaction<'_>,
+    observation: &AntigravityObservation,
+) -> Result<bool, CoreError> {
+    let previous = tx
+        .query_row(
+            "SELECT project, process_ticks, observed_at_ms, event
                  FROM antigravity_hook_observation_v1
                  WHERE instance = ?1 AND conversation_id = ?2",
-                params![observation.instance, observation.conversation_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, u64>(1)?,
-                        row.get::<_, u64>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let mut event = observation.event;
-        let mut observed_at_ms = observation.observed_at_ms;
-        if let Some((project, ticks, previous_capture, previous_event)) = previous {
-            if project != observation.project || ticks > observation.process_ticks {
+            params![observation.instance, observation.conversation_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let mut event = observation.event;
+    let mut observed_at_ms = observation.observed_at_ms;
+    if let Some((project, ticks, previous_capture, previous_event)) = previous {
+        if project != observation.project || ticks > observation.process_ticks {
+            return Ok(false);
+        }
+        if ticks == observation.process_ticks {
+            let previous: AntigravityHookEvent = serde_json::from_str(&previous_event)?;
+            if previous == event || previous == AntigravityHookEvent::AmbiguousSameTick {
                 return Ok(false);
             }
-            if ticks == observation.process_ticks {
-                let previous: AntigravityHookEvent = serde_json::from_str(&previous_event)?;
-                if previous == event || previous == AntigravityHookEvent::AmbiguousSameTick {
-                    return Ok(false);
-                }
-                observed_at_ms = observed_at_ms.min(previous_capture);
-                event = AntigravityHookEvent::AmbiguousSameTick;
-            }
+            observed_at_ms = observed_at_ms.min(previous_capture);
+            event = AntigravityHookEvent::AmbiguousSameTick;
         }
+    }
 
-        let json_event = serde_json::to_string(&event)?;
-        tx.execute(
-            "INSERT INTO antigravity_hook_observation_v1 (
+    let json_event = serde_json::to_string(&event)?;
+    tx.execute(
+        "INSERT INTO antigravity_hook_observation_v1 (
                 instance, conversation_id, project, process_ticks, observed_at_ms, event
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (instance, conversation_id) DO UPDATE SET
                 process_ticks = excluded.process_ticks,
                 observed_at_ms = excluded.observed_at_ms,
                 event = excluded.event",
-            params![
-                observation.instance,
-                observation.conversation_id,
-                observation.project,
-                observation.process_ticks,
-                observed_at_ms,
-                json_event
-            ],
-        )?;
-        tx.commit()?;
-        Ok(true)
-    }
+        params![
+            observation.instance,
+            observation.conversation_id,
+            observation.project,
+            observation.process_ticks,
+            observed_at_ms,
+            json_event
+        ],
+    )?;
+    Ok(true)
 }
 
 fn find_opencode_binding(
@@ -319,13 +457,50 @@ pub fn valid_opencode_session(value: &str) -> bool {
     })
 }
 
+/// Whether a value is an exact canonical, non-nil Antigravity root conversation UUID.
+pub fn valid_antigravity_conversation(value: &str) -> bool {
+    value.len() == 36
+        && uuid::Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
+}
+
+fn validate_antigravity_conversation(value: &str) -> Result<(), CoreError> {
+    if !valid_antigravity_conversation(value) {
+        return Err(invalid(
+            "conversation_id",
+            "expected a canonical non-nil UUID",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_antigravity_key(key: &AntigravityConversationKey) -> Result<(), CoreError> {
+    validate_instance(&key.instance)?;
+    validate_project(&key.project)?;
+    validate_digest("project_fingerprint", &key.project_fingerprint)?;
+    validate_antigravity_conversation(&key.conversation_id)
+}
+
+fn validate_antigravity_observation(observation: &AntigravityObservation) -> Result<(), CoreError> {
+    validate_instance(&observation.instance)?;
+    validate_project(&observation.project)?;
+    validate_antigravity_conversation(&observation.conversation_id)?;
+    if observation.event == AntigravityHookEvent::AmbiguousSameTick {
+        return Err(invalid("event", "expected an App hook event"));
+    }
+    Ok(())
+}
+
 fn validate_instance(value: &str) -> Result<(), CoreError> {
+    validate_digest("instance", value)
+}
+
+fn validate_digest(field: &'static str, value: &str) -> Result<(), CoreError> {
     if value.len() != 64
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(invalid("instance", "expected a lowercase SHA-256 digest"));
+        return Err(invalid(field, "expected a lowercase SHA-256 digest"));
     }
     Ok(())
 }

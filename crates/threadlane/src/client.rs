@@ -163,6 +163,19 @@ impl SupervisorClient {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) async fn antigravity_conversation(
+        &self,
+        request: &crate::external_clients::AntigravityBindingRequest,
+    ) -> Result<crate::external_clients::AntigravityBindingResponse, Error> {
+        self.send_json(
+            Method::POST,
+            crate::external_clients::ANTIGRAVITY_BINDING_PATH,
+            Some(request),
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) async fn antigravity_observation(
         &self,
         request: &crate::external_clients::AntigravityObservationRequest,

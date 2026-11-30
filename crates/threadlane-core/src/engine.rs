@@ -204,6 +204,9 @@ impl Core {
              WHERE NOT EXISTS (
                  SELECT 1 FROM client_conversation_bindings_v1 AS external
                  WHERE external.binding_id = b.binding_id
+                 UNION ALL
+                 SELECT 1 FROM antigravity_app_conversation_v1 AS external
+                 WHERE external.binding_id = b.binding_id
              )
              ORDER BY rowid ASC",
         )?;
