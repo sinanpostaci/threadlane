@@ -806,9 +806,9 @@ function projectCallRow(
   };
 }
 
-// The reserved UUIDv8 namespace belongs to external Worker receipts.
+// External Worker receipt UUIDs use the OpenCode (tlex) and Antigravity (tlag) prefixes.
 function isCodexNavigationUuid(value: string | null | undefined): value is string {
-  return isCanonicalUuid(value) && !/^746c6578-[0-9a-f]{4}-8/i.test(value.trim());
+  return isCanonicalUuid(value) && !/^(?:746c6578|746c6167)-[0-9a-f]{4}-8/i.test(value.trim());
 }
 
 export function resolveSessionCodexChatTarget(
