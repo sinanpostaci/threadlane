@@ -1206,7 +1206,9 @@ async fn handle_antigravity_observation(
     Json<crate::external_clients::AntigravityObservationResponse>,
     (StatusCode, Json<ApiError>),
 > {
-    use crate::external_clients::{AntigravityObservationRequest, AntigravityObservationResponse};
+    use crate::external_clients::{
+        AntigravityObservationRequest, AntigravityObservationResponse, ScopeFencePath,
+    };
 
     verify_bearer_auth(&headers, &state.token)?;
     let request: AntigravityObservationRequest = parse_json_body(body)?;
@@ -1237,7 +1239,13 @@ async fn handle_antigravity_observation(
                     map_core_error(&state, "Antigravity observation scope check failed", err)
                 })?;
             if conflicts {
-                return revoke_antigravity_conversation(&state, access, &key).await;
+                return revoke_antigravity_conversation(
+                    &state,
+                    access,
+                    &key,
+                    ScopeFencePath::announce_revocation,
+                )
+                .await;
             }
             access
                 .core_mut()
@@ -1251,7 +1259,13 @@ async fn handle_antigravity_observation(
                 .map_err(|err| {
                     map_core_error(&state, "Antigravity invalidation scope check failed", err)
                 })?;
-            return revoke_antigravity_conversation(&state, access, &key).await;
+            return revoke_antigravity_conversation(
+                &state,
+                access,
+                &key,
+                ScopeFencePath::announce_revocation,
+            )
+            .await;
         }
         AntigravityObservationRequest::List { project } => access
             .core_mut()
@@ -1263,25 +1277,41 @@ async fn handle_antigravity_observation(
 }
 
 #[cfg(target_os = "linux")]
-async fn revoke_antigravity_conversation(
+async fn revoke_antigravity_conversation<F>(
     state: &SharedState,
     actor: CoreAccessGuard<'_>,
     key: &threadlane_core::client_conversations::AntigravityConversationKey,
+    publish: F,
 ) -> Result<
     Json<crate::external_clients::AntigravityObservationResponse>,
     (StatusCode, Json<ApiError>),
-> {
+>
+where
+    F: FnOnce(&crate::external_clients::ScopeFencePath) -> Result<std::fs::File, Error>
+        + Send
+        + 'static,
+{
     use crate::external_clients::{
         drain_scope_for_revocation, AntigravityObservationResponse, ScopeFencePath,
     };
 
     state.ensure_not_stopping()?;
-    // Publish the admission refusal while the serialized Core turn is still held.
-    // Even a dropped hook response leaves this scope durably revoked.
-    let file = ScopeFencePath::new(&state.state_dir, key)
-        .and_then(|scope| scope.announce_revocation())
-        .map_err(antigravity_fence_error)?;
+    // Shared permits admitted before marker publication precede revocation.
+    // The blocking filesystem publication must not hold the control actor.
     drop(actor);
+    let state_dir = state.state_dir.clone();
+    let publication_key = key.clone();
+    let file = tokio::task::spawn_blocking(move || {
+        let scope = ScopeFencePath::new(&state_dir, &publication_key)?;
+        publish(&scope)
+    })
+    .await
+    .map_err(|_| {
+        antigravity_fence_error(Error::Transport(
+            "Antigravity conversation revocation could not be published".into(),
+        ))
+    })?
+    .map_err(antigravity_fence_error)?;
     let _exclusive = drain_scope_for_revocation(file)
         .await
         .map_err(antigravity_fence_error)?;
@@ -2805,6 +2835,113 @@ mod tests {
     const OTHER_THREAD_UUID: &str = "44444444-4444-4444-8444-444444444444";
     const INSTANCE_ID: &str = "hst_55555555555555555555555555555555";
     const STALE_INSTANCE_ID: &str = "hst_66666666666666666666666666666666";
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_revocation_publication_does_not_hold_the_sibling_core_turn() {
+        use crate::external_clients::ScopeFencePath;
+        use threadlane_core::client_conversations::{
+            AntigravityConversationKey, AntigravityHookEvent, AntigravityObservation,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("control");
+        let handle = Supervisor::start(SupervisorConfig::new(&state_dir))
+            .await
+            .unwrap();
+        let control = SupervisorClient::from_state_dir(&state_dir).unwrap();
+        let original = AntigravityConversationKey {
+            instance: "a".repeat(64),
+            conversation_id: THREAD_UUID.into(),
+            project: "/project".into(),
+            project_fingerprint: "b".repeat(64),
+        };
+        let sibling = AntigravityConversationKey {
+            conversation_id: OTHER_THREAD_UUID.into(),
+            ..original.clone()
+        };
+        let (original_binding, sibling_binding) = {
+            let mut actor = handle.shared.acquire_for_request().await.unwrap();
+            let mut enroll = |key: &AntigravityConversationKey| {
+                actor
+                    .core_mut()
+                    .record_verified_antigravity_observation(
+                        &AntigravityObservation {
+                            instance: key.instance.clone(),
+                            conversation_id: key.conversation_id.clone(),
+                            project: key.project.clone(),
+                            process_ticks: 10,
+                            observed_at_ms: 100,
+                            event: AntigravityHookEvent::SessionStart,
+                        },
+                        &key.project_fingerprint,
+                    )
+                    .unwrap();
+                actor
+                    .core_mut()
+                    .enroll_antigravity_conversation(key)
+                    .unwrap()
+            };
+            (enroll(&original), enroll(&sibling))
+        };
+        let admitted = ScopeFencePath::new(&state_dir, &original)
+            .unwrap()
+            .lock_live()
+            .unwrap();
+        let pending = Arc::new(Notify::new());
+        let (release, disk_wait) = std::sync::mpsc::channel();
+        let revocation = {
+            let state = handle.shared.clone();
+            let pending = pending.clone();
+            tokio::spawn(async move {
+                let actor = state.acquire_for_request().await.unwrap();
+                revoke_antigravity_conversation(&state, actor, &original, move |scope| {
+                    let file = scope.announce_revocation()?;
+                    pending.notify_one();
+                    disk_wait
+                        .recv()
+                        .map_err(|_| Error::Transport("fixture channel closed".into()))?;
+                    Ok(file)
+                })
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(3), pending.notified())
+            .await
+            .unwrap();
+
+        let original = control.clone().scoped(original_binding).unwrap();
+        let sibling = control.scoped(sibling_binding).unwrap();
+        let (refused, sibling_item) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                original.list_backlog_items(None, Some(1)),
+                sibling.create_backlog_item(
+                    "sibling-key".into(),
+                    "Sibling work".into(),
+                    "Sibling is available".into(),
+                    "Fixture".into(),
+                    threadlane_core::BacklogItemKind::Coworker,
+                ),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("scope is revoked or busy"));
+        assert_eq!(sibling_item.unwrap().title, "Sibling work");
+        assert!(!revocation.is_finished());
+
+        drop(admitted);
+        release.send(()).unwrap();
+        let Json(response) = revocation.await.unwrap().unwrap();
+        assert!(matches!(
+            response,
+            crate::external_clients::AntigravityObservationResponse::Recorded
+        ));
+        handle.shutdown().await;
+    }
 
     #[tokio::test]
     async fn diagnostic_persistence_failure_keeps_terminal_recording_available_and_terminal_failure_still_fences(
