@@ -83,8 +83,8 @@ user asks for one.
 | Client | Verified workflow | Current limit |
 | --- | --- | --- |
 | Codex Desktop on Linux/NixOS | Pair a project chat, approve a Worker, receive its result, verify delivery and record Done. | An open chat can keep its previous MCP process after an upgrade. Compare **Settings → Codex integration → Package and guide identity** with the guide served in that chat. |
-| OpenCode Desktop 2.4.2 | In the opt-in pilot, the original open session retrieved the result, acknowledged it and recorded one Done. The Worker used a real provider and a deterministic fixture drove the chat turns. | Returning to a pinned conversation is user-initiated. Automatic delivery to an idle, busy or closed chat is unqualified. |
-| Antigravity Desktop 2.35.2 on Linux | In the signed-in, operator-assisted pilot, a real Worker delivered to the original open chat. A second chat reused the project with its own identity. | Automatic return to a background chat and recovery of its Worker after an App or backend restart remain unverified. |
+| OpenCode Desktop 2.4.2 | The original open chat acknowledged a real Worker's result and recorded one Done. With result notifications enabled, a Worker finishing in a pinned background tab raises one notice. Selecting it returns to that tab. | The background notification was tested with a deterministic Worker on the installed Desktop. It requires an open destination tab in the pinned window. |
+| Antigravity Desktop 2.35.2 on Linux | A signed-in test chat received a real Worker's delivery and recorded one Done. An opt-in history tool can read that original receipt after restart once Threadlane verifies the same conversation and workspace. | The history read passed development tests. Reopening the original signed-in chat and automatic delivery to an inactive chat still need live acceptance. |
 
 [Codex product contract](docs/MINIMAL-CHAT-MVP.md) · [OpenCode and Antigravity setup and acceptance](docs/EXTERNAL-CHAT-PROTOTYPES.md)
 

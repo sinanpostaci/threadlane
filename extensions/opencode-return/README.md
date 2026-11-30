@@ -48,10 +48,35 @@ ambiguous window or tab, changed scope, or changed sidecar fails verification.
 A new Desktop window requires a fresh pin. A restarted sidecar also requires
 a refreshed scope file from that server.
 
-The App supplies sidecar authentication inside the main process. Use the scope
-file only for the identity fields listed above. A window-scoped SDK IPC contract
-checks those fields with two read-only sidecar operations. The sole effect of
-the command is focusing the verified existing tab. Worker delivery and
-closed-client recovery have separate acceptance requirements.
+The App supplies sidecar authentication inside the main process. A window-scoped
+SDK IPC contract checks the identity fields with two read-only sidecar operations.
+The return command focuses the verified existing tab.
+
+## Background Worker result indicator
+
+To observe one admitted Worker, create a mode-0600 file at
+`${XDG_CONFIG_HOME:-$HOME/.config}/threadlane/opencode-result-reader.json`.
+Set `executable` to the canonical absolute path to `threadlane-opencode-worker`
+from the trusted Threadlane installation. Set `sha256` to the lowercase SHA-256
+of that executable. The OpenCode main process uses this independent pin and keeps
+the sidecar credentials in-process.
+
+Add a `result` object to the private scope file with the Worker pilot's canonical
+`state_dir`, `registry_dir`,
+`plans_dir`, `authority_dir`, and `sessions_dir`, the exact `approval_id`, and the
+`execution_ref` returned by the guarded start. Pin the target after recording
+these fields. The window checks for a terminal result while the target stays
+open. If the scope or reader becomes unverified, observation stops and requires
+a fresh pin.
+
+A verified terminal result shows one persistent OpenCode toast for that execution
+in the pinned window. The selected tab stays in place. **Return to original
+chat** rechecks the exact session and selects the pinned tab only on a click.
+Closing that tab removes the pin and any outstanding toast. Each new window
+requires an explicit pin. The indicator uses the verified host result and the
+original control-plane receipt. Its fixed status text distinguishes readiness for
+review from durably recorded acceptance. The observer reads existing state and
+stops after the first terminal receipt. Archived, closed, or moved native
+sessions and closed applications are outside this route.
 
 [OpenCode 2.4.2 tabs and notification APIs](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/plugin/src/gui/host-apis.ts#L1492-L1606) · [OpenCode 2.4.2 main-process SDK](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/plugin/src/gui/main.ts)

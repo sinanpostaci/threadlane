@@ -72,6 +72,51 @@ pub struct VerifiedOpenCodeScope {
 }
 
 impl VerifiedOpenCodeScope {
+    /// Resolve an existing enrollment for a trusted local Desktop observer.
+    ///
+    /// The caller authenticates the sidecar and checks the live session before and after
+    /// observation. This read-only lookup rechecks the kernel process and pinned instance
+    /// without receiving the sidecar's credentials or creating an enrollment.
+    pub async fn from_desktop_observation(
+        scope: &OpenCodeScope,
+        pid: u32,
+        start_ticks: u64,
+        boot_id: &str,
+        instance: &str,
+        session: &str,
+    ) -> Result<Self, Error> {
+        if !valid_opencode_session(session) || linux::boot_id()? != boot_id {
+            return Err(linux::unverified());
+        }
+        let expected = linux::process(pid)?;
+        let executable = canonical_absolute(&scope.server_executable)?;
+        let database = canonical_absolute(&scope.server_database)?;
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, scope.port);
+        if expected.start_ticks != start_ticks || opencode_instance(&database, address)? != instance
+        {
+            return Err(linux::unverified());
+        }
+        let key = OpenCodeConversationKey {
+            instance: instance.to_string(),
+            session_id: session.to_string(),
+            project: canonical_project(&scope.project)?,
+        };
+        linux::prove_server(expected, &executable, &database, address)?;
+        let control = SupervisorClient::from_state_dir_lazy(&scope.state_dir)?;
+        let binding_id = enrolled_binding(&control, &key, false).await?;
+        linux::prove_server(expected, &executable, &database, address)?;
+        if opencode_instance(&database, address)? != instance {
+            return Err(linux::unverified());
+        }
+        let authority_owner =
+            external_execution_owner(&binding_id).map_err(|_| linux::unverified())?;
+        Ok(Self {
+            key,
+            binding_id,
+            authority_owner,
+        })
+    }
+
     /// Exact external server, session and canonical project scope.
     pub fn key(&self) -> &OpenCodeConversationKey {
         &self.key
@@ -226,18 +271,25 @@ impl OpenCodeAdapter {
         enroll: bool,
     ) -> Result<(OpenCodeConversationKey, String, bool), Error> {
         let (key, archived) = self.source.verify(session).await?;
-        let response = self
-            .control
-            .opencode_conversation(&OpenCodeBindingRequest {
-                key: key.clone(),
-                enroll,
-            })
-            .await?;
-        let binding_id = response.binding_id.ok_or_else(|| {
-            Error::Transport("verified OpenCode session has no Threadlane enrollment".into())
-        })?;
+        let binding_id = enrolled_binding(&self.control, &key, enroll).await?;
         Ok((key, binding_id, archived))
     }
+}
+
+async fn enrolled_binding(
+    control: &SupervisorClient,
+    key: &OpenCodeConversationKey,
+    enroll: bool,
+) -> Result<String, Error> {
+    let response = control
+        .opencode_conversation(&OpenCodeBindingRequest {
+            key: key.clone(),
+            enroll,
+        })
+        .await?;
+    response.binding_id.ok_or_else(|| {
+        Error::Transport("verified OpenCode session has no Threadlane enrollment".into())
+    })
 }
 
 impl OpenCodeSource {

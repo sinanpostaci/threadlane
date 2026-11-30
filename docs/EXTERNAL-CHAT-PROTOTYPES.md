@@ -8,7 +8,7 @@ in all three clients.
 
 | Surface | Available in the prototype | Qualification still required |
 | --- | --- | --- |
-| OpenCode 2.4.2 local server for Desktop | Explicit enrollment, read-only MCP, and an opt-in guarded Worker pilot with open-session pull and ACK. A synthetic project completed delivery with a real Codex CLI Worker. | Automatic window focus from the adapter and push to an idle, busy or closed original chat |
+| OpenCode 2.4.2 local server for Desktop | Explicit enrollment, read-only MCP, guarded Worker delivery and ACK. With the optional Desktop extension, a pinned background tab can receive a terminal-result notice while a sibling stays selected. | Automatic conversation turns and delivery to a closed tab or a different window |
 | Antigravity App 2.35.2 on Linux | The original conversation enrolled, read its own status, ran one approved Worker and recorded one durable Done. A second chat reused the same native project and required its own enrollment. Opt-in read-only Worker history recovery is covered by source fixtures. | Live original-chat recovery across App/backend restart, fork, move, and automatic push or focus |
 | OpenCode TUI, Antigravity CLI and IDE | No external chat adapter | Separate client qualification |
 
@@ -90,7 +90,10 @@ makes only read requests and never uses those routes. The OpenCode GUI API has
 a session-tab operation that accepts a server ID and session ID. For a
 single open Desktop window connected to its own local sidecar, the optional
 [Desktop return extension](../extensions/opencode-return/README.md) lets the
-user pin an open session and return to its tab later. See the
+user pin an open session and return to its tab later. With result notifications
+enabled, the extension reads the exact approved task and offers to open the
+pinned tab when its Worker finishes. The user can keep working in another tab.
+See the
 [OpenCode API](https://opencode.ai/docs/api), the
 [pinned MCP metadata source](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/mcp/client.ts#L899-L911)
 and the
