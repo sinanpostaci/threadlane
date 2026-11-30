@@ -5,7 +5,7 @@ const { request } = require("node:http")
 const { homedir } = require("node:os")
 const { promisify } = require("node:util")
 const { Schema } = require("effect")
-const { createEffect, onCleanup } = require("solid-js")
+const { createEffect, createSignal, onCleanup } = require("solid-js")
 const { Ipc, Plugin, TitlebarItem } = require("@opencode/plugin/gui")
 
 const Selection = Schema.Struct({
@@ -274,8 +274,9 @@ module.exports.default = Plugin.define({
   setup(ctx) {
     if (!ctx.app.packaged || ctx.app.version !== "2.4.2") return
     const check = ctx.main(Check)
-    let armed
-    let pending = false
+    const [armed, setArmed] = createSignal()
+    let selecting
+    let disposed = false
     let timer
     let resultToast
     const delivered = new Set()
@@ -295,7 +296,7 @@ module.exports.default = Plugin.define({
       clearTimeout(timer)
       resultToast?.dismiss()
       resultToast = undefined
-      armed = undefined
+      setArmed(undefined)
     }
 
     function pinnedTab(pin) {
@@ -304,21 +305,24 @@ module.exports.default = Plugin.define({
     }
 
     createEffect(() => {
-      // Subscribe even before the user arms the target.
-      ctx.tabs.list()
-      if (armed && !pinnedTab(armed)) disarm()
+      const pin = armed()
+      if (pin && !pinnedTab(pin)) disarm()
     })
-    onCleanup(disarm)
+    onCleanup(() => {
+      disposed = true
+      selecting = undefined
+      disarm()
+    })
 
     async function watchResult(pin) {
-      if (armed !== pin || !pinnedTab(pin)) return
+      if (armed() !== pin || !pinnedTab(pin)) return
       let result = "invalid"
       try {
         result = await check.result(pin.target)
       } catch {
         // A lost IPC connection supplies no terminal evidence.
       }
-      if (armed !== pin || !pinnedTab(pin)) return
+      if (armed() !== pin || !pinnedTab(pin)) return
       if (result === "invalid") {
         disarm()
         return
@@ -334,42 +338,43 @@ module.exports.default = Plugin.define({
         title: RESULT_TITLES[result.status],
         description: "The result belongs to the pinned OpenCode chat.",
         persistent: true,
-        actions: [{ label: "Return to original chat", run: () => {
-          if (armed === pin) void select(false)
-        } }],
+        actions: [{ label: "Return to original chat", run: () => void select(false, pin) }],
       })
     }
 
-    async function select(arm) {
-      if (pending) return
-      pending = true
+    async function select(arm, pin = armed()) {
+      if (disposed || (!arm && (selecting || pin !== armed()))) return
+      const request = {}
+      const isCurrent = () => selecting === request && (arm || armed() === pin)
+      selecting = request
+      if (arm) disarm()
       try {
         const target = await check.selected()
+        if (!isCurrent()) return
         const tab = target && tabFor(target)
         if (!tab || (!arm && (
-          !armed || !sameSelection(target, armed.target) ||
-          tab.key !== armed.key || tab.session.server.data !== armed.controller
+          !pin || !sameSelection(target, pin.target) || tab.key !== pin.key || tab.session.server.data !== pin.controller
         ))) {
           disarm()
           ctx.toast.show({ title: "OpenCode session could not be verified", variant: "error" })
           return
         }
         if (arm) {
-          disarm()
-          armed = { target, key: tab.key, controller: tab.session.server.data }
+          const pin = { target, key: tab.key, controller: tab.session.server.data }
+          setArmed(pin)
           ctx.toast.show({ title: "Threadlane session ready to return" })
           if (target.resultWatch) {
-            const pin = armed
             timer = setTimeout(() => void watchResult(pin), RESULT_INTERVAL_MS)
           }
         } else {
           ctx.tabs.focus(tab.key)
         }
       } catch {
+        if (!isCurrent()) return
         disarm()
         ctx.toast.show({ title: "OpenCode session could not be verified", variant: "error" })
       } finally {
-        pending = false
+        if (selecting === request) selecting = undefined
       }
     }
 

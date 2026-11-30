@@ -79,4 +79,7 @@ review from durably recorded acceptance. The observer reads existing state and
 stops after the first terminal receipt. Archived, closed, or moved native
 sessions and closed applications are outside this route.
 
+Run the renderer lifecycle regressions from the source checkout with
+`node extensions/opencode-return/test/return.test.cjs`.
+
 [OpenCode 2.4.2 tabs and notification APIs](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/plugin/src/gui/host-apis.ts#L1492-L1606) · [OpenCode 2.4.2 main-process SDK](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/plugin/src/gui/main.ts)

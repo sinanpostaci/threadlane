@@ -162,6 +162,9 @@ jobs:
       - name: Run published ordinary Worker closure examples
         run: node skills/threadlane/references/ordinary-closure.test.mjs
 
+      - name: Test OpenCode result notifications and tab selection
+        run: node extensions/opencode-return/test/return.test.cjs
+
       - name: Run frontend tests
         run: npm --prefix apps/desktop test
 

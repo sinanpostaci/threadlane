@@ -175,6 +175,48 @@ enum ResultStatus {
     Rejected,
 }
 
+fn terminal_status(
+    snapshot: &WorkerBacklogNoticeSnapshot,
+    summary: &TaskTerminalSummary,
+) -> Option<ResultStatus> {
+    let execution = &snapshot.execution;
+    let dispatch = execution.dispatch_receipt.as_ref()?;
+    let authority = &execution.authority;
+    if summary.finished_at_ms.is_none()
+        || summary.approval_id != authority.approval_id
+        || summary.subject_digest != authority.subject_digest
+        || summary.task_id != authority.task_id
+        || summary.task_digest != authority.task_digest
+        || summary.binding_id != execution.binding_id
+        || summary.session_binding_id != dispatch.session_binding_id
+        || summary.run_id != dispatch.run_id
+        || summary.worker_id != dispatch.worker_id
+    {
+        return None;
+    }
+    match (&summary.worker_status, snapshot.item.status) {
+        (WorkerStatus::Completed, BacklogStatus::Done) if execution.completion.is_some() => {
+            Some(ResultStatus::Done)
+        }
+        (WorkerStatus::Completed, BacklogStatus::Doing) => Some(ResultStatus::ReadyForReview),
+        (WorkerStatus::Completed, BacklogStatus::Blocked)
+            if execution.acceptance_rejection.is_some() =>
+        {
+            Some(ResultStatus::Rejected)
+        }
+        (WorkerStatus::Failed, BacklogStatus::Doing | BacklogStatus::Blocked) => {
+            Some(ResultStatus::Failed)
+        }
+        (WorkerStatus::Cancelled, BacklogStatus::Doing | BacklogStatus::Blocked) => {
+            Some(ResultStatus::Cancelled)
+        }
+        (WorkerStatus::TimedOut, BacklogStatus::Doing | BacklogStatus::Blocked) => {
+            Some(ResultStatus::TimedOut)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,47 +328,5 @@ mod tests {
         );
         summary.finished_at_ms = None;
         assert_eq!(terminal_status(&snapshot, &summary), None);
-    }
-}
-
-fn terminal_status(
-    snapshot: &WorkerBacklogNoticeSnapshot,
-    summary: &TaskTerminalSummary,
-) -> Option<ResultStatus> {
-    let execution = &snapshot.execution;
-    let dispatch = execution.dispatch_receipt.as_ref()?;
-    let authority = &execution.authority;
-    if summary.finished_at_ms.is_none()
-        || summary.approval_id != authority.approval_id
-        || summary.subject_digest != authority.subject_digest
-        || summary.task_id != authority.task_id
-        || summary.task_digest != authority.task_digest
-        || summary.binding_id != execution.binding_id
-        || summary.session_binding_id != dispatch.session_binding_id
-        || summary.run_id != dispatch.run_id
-        || summary.worker_id != dispatch.worker_id
-    {
-        return None;
-    }
-    match (&summary.worker_status, snapshot.item.status) {
-        (WorkerStatus::Completed, BacklogStatus::Done) if execution.completion.is_some() => {
-            Some(ResultStatus::Done)
-        }
-        (WorkerStatus::Completed, BacklogStatus::Doing) => Some(ResultStatus::ReadyForReview),
-        (WorkerStatus::Completed, BacklogStatus::Blocked)
-            if execution.acceptance_rejection.is_some() =>
-        {
-            Some(ResultStatus::Rejected)
-        }
-        (WorkerStatus::Failed, BacklogStatus::Doing | BacklogStatus::Blocked) => {
-            Some(ResultStatus::Failed)
-        }
-        (WorkerStatus::Cancelled, BacklogStatus::Doing | BacklogStatus::Blocked) => {
-            Some(ResultStatus::Cancelled)
-        }
-        (WorkerStatus::TimedOut, BacklogStatus::Doing | BacklogStatus::Blocked) => {
-            Some(ResultStatus::TimedOut)
-        }
-        _ => None,
     }
 }
