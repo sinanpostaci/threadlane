@@ -7,7 +7,7 @@ opt-in. For the normal Codex workflow, see the
 | Surface | Available in the prototype | Qualification still required |
 | --- | --- | --- |
 | OpenCode 2.4.2 local server for Desktop | Explicit enrollment, read-only MCP, and an opt-in guarded Worker pilot with open-session pull and ACK. A synthetic project completed delivery with a real Codex CLI Worker. | Automatic window focus from the adapter and push to an idle, busy or closed original chat |
-| Antigravity App 2.35.2 on Linux | Native diagnostic confirmed the hook-to-MCP identity on the pinned App build. The opt-in product adapter offers verified enrollment, read-only backlog tools and a separate guarded Worker pilot. | Live product enrollment and Worker delivery, App/backend restart recovery, and native push or focus |
+| Antigravity App 2.35.2 on Linux | The native diagnostic matched the hook and MCP identities. The packaged verified hook recorded a real SessionStart. The opt-in product adapter offers verified enrollment, read-only backlog tools and a separate guarded Worker pilot. | Live product enrollment and Worker delivery, App/backend restart recovery, and native push or focus |
 | OpenCode TUI, Antigravity CLI and IDE | No external chat adapter | Separate client qualification |
 
 An OpenCode tool result contains the selected server instance, original session
@@ -402,6 +402,10 @@ Those tests use fixtures. Real client qualification is tracked independently:
   recorded one durable Done with physical digests and an independent
   acceptance check. Replaying the original completion preserved the Done
   revision. The Worker emitted zero human question events.
+- In a separate synthetic conversation in the signed-in 2.35.2 App, the
+  packaged verified hook recorded one SessionStart for the expected project
+  in a fresh private supervisor database. The project prevented model inference
+  during the probe. There were zero enrollments, Worker starts or completions.
 - After sign-in to the isolated Antigravity App 2.35.2, a native diagnostic
   MCP call carried the same root UUID as the exact project's `SessionStart`
   hook. An explicit-exec hook and the MCP child shared the same pinned App
