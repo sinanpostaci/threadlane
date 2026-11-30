@@ -135,6 +135,18 @@ let
       for command in inventory cleanup archive-create archive-verify archive-restore; do
         "$worker" "$command" --help > /dev/null
       done
+      ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+        for adapter in threadlane-opencode-worker threadlane-antigravity-worker; do
+          test -x "$out/bin/$adapter"
+          "$out/bin/$adapter" --help > /dev/null
+          for command in owner prepare record mcp; do
+            "$out/bin/$adapter" "$command" --help > /dev/null
+          done
+        done
+        for command in antigravity-hook antigravity-observations antigravity-enroll antigravity-mcp; do
+          "$out/bin/threadlane" external-client "$command" --help > /dev/null
+        done
+      ''}
       runHook postInstallCheck
     '';
 

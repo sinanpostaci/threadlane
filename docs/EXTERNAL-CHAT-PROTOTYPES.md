@@ -7,7 +7,7 @@ opt-in. For the normal Codex workflow, see the
 | Surface | Available in the prototype | Qualification still required |
 | --- | --- | --- |
 | OpenCode 2.4.2 local server for Desktop | Explicit enrollment, read-only MCP, and an opt-in guarded Worker pilot with open-session pull and ACK. A synthetic project completed delivery with a real Codex CLI Worker. | Automatic window focus from the adapter and push to an idle, busy or closed original chat |
-| Antigravity App 2.35.2 | Passive hook collector for a selected single-workspace project, verified with fixture input | Authenticated App hook capture, hook-to-MCP correlation, an original-chat return path, and Worker acceptance |
+| Antigravity App 2.35.2 on Linux | Native diagnostic confirmed the hook-to-MCP identity on the pinned App build. The opt-in product adapter offers verified enrollment, read-only backlog tools and a separate guarded Worker pilot. | Live product enrollment and Worker delivery, App/backend restart recovery, and native push or focus |
 | OpenCode TUI, Antigravity CLI and IDE | No external chat adapter | Separate client qualification |
 
 An OpenCode tool result contains the selected server instance, original session
@@ -146,13 +146,24 @@ The report independently verified the frozen executable, model and effort
 arguments, TaskFiles permission scope and a complete natural turn.
 See [Codex worker evidence](CODEX-CODER.md).
 
-## Antigravity App hooks
+## Antigravity App enrollment and read-only MCP
 
-Use an isolated Antigravity App workspace and a trusted configuration. Start
-the Threadlane supervisor in the selected private state directory. Add the
-following entries to that workspace's `.agents/hooks.json` and replace the
-example paths. Pass the actual App executable from `/proc/<pid>/exe`, not a
-shell launcher or the `agy` CLI.
+Use an isolated Linux App profile, one trusted project folder and a private,
+dedicated Threadlane supervisor. Use the exact supported App 2.35.2 bundle
+and the actual App executable reported by `/proc/<pid>/exe`. The adapter
+checks the App executable, `app.asar`, the language server and their live
+process identities. The App launcher and `agy` CLI are separate executables.
+The supervisor, hooks and MCP server must run in the same local environment.
+Replace the example paths with absolute canonical paths.
+
+```sh
+/opt/threadlane/bin/threadlane serve --state-dir /example/private/control
+```
+
+Leave the supervisor running and use a separate operator terminal for the
+remaining commands. In the trusted project, add this hook group to
+`.agents/hooks.json`. Keep `exec` in each hook command so the verified
+language server is the hook's direct parent.
 
 ```json
 {
@@ -160,21 +171,21 @@ shell launcher or the `agy` CLI.
     "SessionStart": [
       {
         "type": "command",
-        "command": "/opt/threadlane/bin/threadlane external-client antigravity-hook --state-dir /example/private/threadlane --project /example/projects/my-project --app-executable /example/antigravity-real-binary --event session-start",
+        "command": "exec /opt/threadlane/bin/threadlane external-client antigravity-hook --state-dir /example/private/control --project /example/projects/my-project --app-executable /example/antigravity/antigravity --event session-start --verified-app",
         "timeout": 3
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "/opt/threadlane/bin/threadlane external-client antigravity-hook --state-dir /example/private/threadlane --project /example/projects/my-project --app-executable /example/antigravity-real-binary --event pre-invocation",
+        "command": "exec /opt/threadlane/bin/threadlane external-client antigravity-hook --state-dir /example/private/control --project /example/projects/my-project --app-executable /example/antigravity/antigravity --event pre-invocation --verified-app",
         "timeout": 3
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "/opt/threadlane/bin/threadlane external-client antigravity-hook --state-dir /example/private/threadlane --project /example/projects/my-project --app-executable /example/antigravity-real-binary --event stop",
+        "command": "exec /opt/threadlane/bin/threadlane external-client antigravity-hook --state-dir /example/private/control --project /example/projects/my-project --app-executable /example/antigravity/antigravity --event stop --verified-app",
         "timeout": 3
       }
     ]
@@ -182,27 +193,166 @@ shell launcher or the `agy` CLI.
 }
 ```
 
-Read the bounded observations for your project with:
+Create `.agents/plugins/threadlane-local/plugin.json` in that same project.
 
-```sh
-threadlane external-client antigravity-observations \
-  --state-dir /example/private/threadlane \
-  --project /example/projects/my-project
+```json
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "threadlane-local",
+  "displayName": "Threadlane Local",
+  "version": "1.0.0",
+  "description": "Read-only Threadlane tools for one enrolled local App conversation."
+}
 ```
 
-The hook expects the exact App binary in its ancestry and exactly one workspace
-matching the configured canonical directory. Other observations are ignored.
-Within an App process instance, late and duplicate hook processes do not replace
-a newer record. Multiple workspaces require independent binding evidence.
-The hook emits the platform's neutral response, including on a refusal. It
-never injects model messages or changes permissions. See
-[App hooks](https://antigravity.google/docs/hooks).
+Put `mcp_config.json` beside the manifest. Give the App a direct command with
+no shell wrapper. Enable the project plugin in the App's
+**Customizations → Installed** and start or restart its MCP server there.
+[App hooks](https://antigravity.google/docs/hooks) ·
+[Project plugins](https://antigravity.google/docs/plugins/#manual-plugin-installation)
 
-App hooks and MCP cards use separate surfaces. The public contracts give hooks
-a conversation UUID and let MCP cards interact with an active App conversation.
-An authenticated correlation to the original hook conversation is still
-required before a card can read its backlog or receive a result. See
-[Antigravity MCP Apps](https://antigravity.google/docs/mcp-apps/).
+```json
+{
+  "mcpServers": {
+    "read": {
+      "command": "/opt/threadlane/bin/threadlane",
+      "args": [
+        "external-client", "antigravity-mcp",
+        "--state-dir", "/example/private/control",
+        "--project", "/example/projects/my-project",
+        "--app-executable", "/example/antigravity/antigravity"
+      ],
+      "tools": { "status": { "eager": true } },
+      "timeoutSeconds": 15
+    }
+  }
+}
+```
+
+After the App emits a verified `SessionStart` for the exact conversation in the
+selected workspace, inspect the bounded observations and enroll that UUID
+explicitly. `APP_PID` is the PID of the selected App in the operator's process
+namespace. `CONVERSATION_UUID` is the exact UUID from that session, never a
+lookup by title, latest chat or neighboring panel.
+
+```bash
+tl=/opt/threadlane/bin/threadlane
+scope=(
+  --state-dir /example/private/control
+  --project /example/projects/my-project
+  --app-executable /example/antigravity/antigravity
+)
+"$tl" external-client antigravity-observations \
+  --state-dir /example/private/control --project /example/projects/my-project
+"$tl" external-client antigravity-enroll "${scope[@]}" \
+  --app-pid "$APP_PID" --conversation "$CONVERSATION_UUID"
+```
+
+The hook records bounded identity and lifecycle data and returns the App's
+neutral response. Older passive observations remain diagnostic. Enrollment
+still requires the exact verified App, process instance and project. Each
+`status`, `backlog_list` and `backlog_get` call requires
+`antigravity.google/root_conversation_id` from the App's MCP metadata and
+resolves that UUID's enrollment. Listing the MCP tools establishes discovery
+only. A sibling or fork needs separate verified capture and enrollment. A
+different or ambiguous workspace reported by a verified hook invalidates the
+enrollment. A move without an observed hook remains an open qualification case.
+
+An App or language-server restart changes the live instance. Old enrollments
+are refused and a fresh enrollment creates a new binding. It cannot retrieve
+the old Worker receipt through the new binding. The old records remain in the
+original store. A supervisor restart under the same App/backend instance can
+reopen that store. Keep the original scope and reconcile original receipts
+before considering any new work. Native push and automatic focus are outside
+this adapter. Google documents `agentapi send-message` for explicitly enabled
+App sidecars. Its delivery semantics remain a separate qualification.
+[App sidecars](https://antigravity.google/docs/sidecars/#agentapi)
+
+## Antigravity App Worker pilot
+
+Use the same enrolled scope and separately designated private registry, plan,
+authority and host-session stores. The pilot takes a trusted preprovisioned
+registry and a published plan for the external binding. The native Codex
+`threadlane-workflow` route requires a Codex thread binding. The pilot's
+`owner` command supplies an internal approval owner for the intent's
+`thread_uuid` field and the exact external `binding_id`.
+
+```bash
+worker=/opt/threadlane/bin/threadlane-antigravity-worker
+stores=(
+  --registry-dir /example/private/registry --plans-dir /example/private/plans
+  --authority-dir /example/private/authority --sessions-dir /example/private/sessions
+)
+target=(--app-pid "$APP_PID" --session "$CONVERSATION_UUID")
+"$worker" "${scope[@]}" "${stores[@]}" owner "${target[@]}"
+```
+
+Save a strict private `0600` `OperatorApprovalIntentV2` JSON file with the
+actual owner and binding, the published plan and registry revisions, exact
+repository and base, one frozen root headless task, approved write paths,
+budgets and `max_parallel: 1`. Use the v2 envelope with `schema_version: 2`,
+`intent` and `task_required_changed_paths`. Use an empty map when the plan
+has no explicit required-change list. Prepare the frozen preview in a private
+`0700` directory.
+
+```bash
+"$worker" "${scope[@]}" "${stores[@]}" prepare "${target[@]}" \
+  --intent /example/private/intent.json --preview-dir /example/private/previews
+```
+
+Read the returned private preview and present the exact model, effort,
+repository, task scope, budgets and subject digest to the human. Record the
+same file and digest only after explicit human consent.
+
+```bash
+"$worker" "${scope[@]}" "${stores[@]}" record "${target[@]}" \
+  --preview "$PREVIEW_PATH" --confirm-subject "$SUBJECT_DIGEST" --operator-approved
+```
+
+Create the storage-only item using the enrolled external binding. Use the
+actual task description and acceptance condition in place of this example.
+Approval recording and item creation start no Worker.
+
+```sh
+"$tl" call --state-dir /example/private/control --binding "$BINDING_ID" \
+  --request '{"op":"backlog_create","command_key":"pilot-item-1","kind":"worker","title":"Write status file","acceptance_condition":"output/STATUS.txt contains state=ready and a newline","delivery_description":"One new status file in the approved task checkout"}'
+```
+
+To enable dispatch for this isolated pilot, add the following `worker` entry
+under `mcpServers` in the same project plugin's configuration, alongside
+`read`. Start or restart the server through the App.
+
+```json
+{
+  "worker": {
+    "command": "/opt/threadlane/bin/threadlane-antigravity-worker",
+    "args": [
+      "--state-dir", "/example/private/control",
+      "--project", "/example/projects/my-project",
+      "--app-executable", "/example/antigravity/antigravity",
+      "--registry-dir", "/example/private/registry",
+      "--plans-dir", "/example/private/plans",
+      "--authority-dir", "/example/private/authority",
+      "--sessions-dir", "/example/private/sessions",
+      "mcp", "--host-executable", "/opt/threadlane/bin/threadlane-host"
+    ],
+    "timeoutSeconds": 60
+  }
+}
+```
+
+From the approved chat, invoke `backlog_worker_start` once with the returned
+`item_id`, its current revision as `expected_revision`, the exact
+`approval_id` and `task_id`, and a fresh stable `command_key` for that start.
+Guarded start owns eligible host startup.
+Pull the exact approval's events and ACK only the returned batch. ACK records
+receipt, and the item still needs independent acceptance. Reconcile the
+original execution with `backlog_worker_result`, inspect the exact physical
+delivery and check the acceptance condition independently. Record Done only
+through `backlog_worker_complete` with the original execution reference,
+current item revision and verified result and delivery digests. Use the exact
+completion receipt to reconcile a missed reply. An unclear Worker outcome
+requires original-receipt recovery before any new start.
 
 ## Acceptance status
 
@@ -252,8 +402,11 @@ Those tests use fixtures. Real client qualification is tracked independently:
   recorded one durable Done with physical digests and an independent
   acceptance check. Replaying the original completion preserved the Done
   revision. The Worker emitted zero human question events.
-- The installed Antigravity App 2.35.2 launched in a fresh isolated profile.
-  It reached the account sign-in gate and emitted zero hook events. Google’s
-  public hook and MCP App contracts are separate, and they did not establish
-  an authenticated original-conversation identity for a later MCP call.
-  Authenticated App hook capture and Worker operation remain unqualified.
+- After sign-in to the isolated Antigravity App 2.35.2, a native diagnostic
+  MCP call carried the same root UUID as the exact project's `SessionStart`
+  hook. An explicit-exec hook and the MCP child shared the same pinned App
+  and language-server ancestry. A second chat in that project produced a
+  different UUID, and the diagnostic refused an ambiguous no-argument
+  lookup. This qualifies the identity inputs used by the pilot. Live product
+  enrollment, guarded Worker dispatch, original-chat pull/ACK/Done and
+  observed App fork, move and restart remain separate gates.
