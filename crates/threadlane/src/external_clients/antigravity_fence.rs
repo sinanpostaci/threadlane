@@ -144,8 +144,14 @@ impl StateGeneration {
 /// The host treats the wire value as a claim and independently rechecks the exact
 /// frozen owner, backing store, enrollment and revocation in its mutation turn.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AntigravityHostEffectScope(Box<AntigravityHostEffectOrigin>);
+
+// The proof is Linux-only, but the many async host reads use types that carry
+// an optional proof. Keep that state pointer-sized for those existing paths.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AntigravityHostEffectScope {
+struct AntigravityHostEffectOrigin {
     app: AppHostProcessProof,
     generation: StateGeneration,
     key: AntigravityConversationKey,
@@ -165,12 +171,12 @@ impl AntigravityHostEffectScope {
         key: &AntigravityConversationKey,
         binding_id: &str,
     ) -> Self {
-        Self {
+        Self(Box::new(AntigravityHostEffectOrigin {
             app: app.clone(),
             generation: generation.clone(),
             key: key.clone(),
             binding_id: binding_id.to_owned(),
-        }
+        }))
     }
 
     #[cfg(test)]
@@ -214,7 +220,7 @@ impl AntigravityHostEffectScope {
         owner: &str,
         project: &Path,
     ) -> Result<(), Error> {
-        if project != Path::new(&self.key.project) {
+        if project != Path::new(&self.0.key.project) {
             return Err(unverified());
         }
         self.acquire_for(binding_id, owner).map(drop)
@@ -232,29 +238,29 @@ impl AntigravityHostEffectScope {
             antigravity_execution_owner, verify_antigravity_binding_readonly,
         };
 
-        if binding_id != self.binding_id
-            || antigravity_execution_owner(&self.binding_id).map_err(|_| unverified())? != owner
+        if binding_id != self.0.binding_id
+            || antigravity_execution_owner(&self.0.binding_id).map_err(|_| unverified())? != owner
         {
             return Err(unverified());
         }
-        self.generation.recheck()?;
-        let fence = ScopeFencePath::new(&self.generation.directory, &self.key)?.lock_live()?;
-        self.app.recheck(&self.key.instance)?;
-        let project = ProjectPin::new(Path::new(&self.key.project))?;
-        if project.canonical() != self.key.project
-            || project.fingerprint() != self.key.project_fingerprint
+        self.0.generation.recheck()?;
+        let fence = ScopeFencePath::new(&self.0.generation.directory, &self.0.key)?.lock_live()?;
+        self.0.app.recheck(&self.0.key.instance)?;
+        let project = ProjectPin::new(Path::new(&self.0.key.project))?;
+        if project.canonical() != self.0.key.project
+            || project.fingerprint() != self.0.key.project_fingerprint
         {
             return Err(unverified());
         }
-        let database = self.generation.directory.join(DATABASE_FILENAME);
-        if !verify_antigravity_binding_readonly(&database, &self.key, &self.binding_id)
+        let database = self.0.generation.directory.join(DATABASE_FILENAME);
+        if !verify_antigravity_binding_readonly(&database, &self.0.key, &self.0.binding_id)
             .map_err(|_| unverified())?
         {
             return Err(unverified());
         }
-        self.generation.recheck()?;
+        self.0.generation.recheck()?;
         project.recheck()?;
-        self.app.recheck(&self.key.instance)?;
+        self.0.app.recheck(&self.0.key.instance)?;
         Ok(fence)
     }
 }
