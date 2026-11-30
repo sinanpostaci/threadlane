@@ -44,6 +44,23 @@ use crate::host_launcher::{
 use crate::open_workflow_stores;
 
 const INPUT_LIMIT: usize = 1024 * 1024;
+const OPENCODE_WORKER_INSTRUCTIONS: &str =
+    "OpenCode Worker pilot. Use only an exact human-confirmed approval and item. Start once. Pull and acknowledge returned events explicitly. Check the original result and physical and semantic delivery independently before Done. This surface does not wake or focus an OpenCode conversation.";
+const ANTIGRAVITY_WORKER_INSTRUCTIONS: &str =
+    "Antigravity Desktop Worker pilot. Use only an exact human-confirmed approval and item in the verified conversation. Start once. Pull and acknowledge returned events explicitly. Check the original result and physical and semantic delivery independently before Done. There is no automatic wake-up or focus.";
+const COMPLETION_REPORTING: &str = concat!(
+    "When the original validated receipt confirms durable Done, give a short assistant message in this same chat in the user's language. ",
+    "State Done, give the original backlog item and revision, and summarize only delivery facts in that receipt. ",
+    "If a reply is lost, reconcile the original receipt in the verified chat. ",
+    "If completion cannot be verified, say so. Keep raw receipts, private paths and logs out of the message. ",
+    "Never repeat dispatch, event acknowledgement or completion just to display a message."
+);
+
+fn worker_mcp_server_config(client_instructions: &str) -> ServerConfig {
+    ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+        format!("{client_instructions}\n\n{COMPLETION_REPORTING}\n\n{NATIVE_CHAT_PROJECT_POLICY}"),
+    )
+}
 
 #[derive(Debug, Args)]
 pub(crate) struct WorkerStores {
@@ -324,8 +341,8 @@ impl ClientAdapter {
 
     fn instructions(&self) -> &'static str {
         match self {
-            Self::OpenCode(_) => "OpenCode Worker pilot. Use only an exact human-confirmed approval and item. Start once. Pull and acknowledge returned events explicitly. Check the original result and physical and semantic delivery independently before Done. This surface does not wake or focus an OpenCode conversation.",
-            Self::Antigravity(_) => "Antigravity Desktop Worker pilot. Use only an exact human-confirmed approval and item in the verified conversation. Start once. Pull and acknowledge returned events explicitly. Check the original result and physical and semantic delivery independently before Done. There is no automatic wake-up or focus.",
+            Self::OpenCode(_) => OPENCODE_WORKER_INSTRUCTIONS,
+            Self::Antigravity(_) => ANTIGRAVITY_WORKER_INSTRUCTIONS,
         }
     }
 }
@@ -734,7 +751,7 @@ impl WorkerMcp {
     }
 
     #[tool(
-        description = "After independent semantic acceptance, record Done for the exact successful execution and delivery digests."
+        description = "After independent semantic acceptance, record Done for the exact successful execution and delivery digests. Use the original validated receipt to confirm Done in a short assistant message in this same chat. If completion cannot be verified, say so. Do not repeat completion just to display a message."
     )]
     async fn backlog_worker_complete(
         &self,
@@ -837,12 +854,7 @@ impl WorkerMcp {
 #[tool_handler(router = self.tools)]
 impl ServerHandler for WorkerMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            format!(
-                "{}\n\n{NATIVE_CHAT_PROJECT_POLICY}",
-                self.adapter.instructions()
-            ),
-        )
+        worker_mcp_server_config(self.adapter.instructions())
     }
 }
 
@@ -881,6 +893,28 @@ fn host_error(error: threadlane_host::HostError) -> ErrorData {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use rmcp::model::{ListToolsResult, PaginatedRequestParams};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // Use the Worker server's discovery metadata without opening external client stores.
+    struct WorkerDiscoveryFixture(&'static str);
+
+    impl ServerHandler for WorkerDiscoveryFixture {
+        fn get_info(&self) -> ServerConfig {
+            worker_mcp_server_config(self.0)
+        }
+
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            Ok(ListToolsResult::with_all_items(
+                WorkerMcp::tool_router().list_all(),
+            ))
+        }
+    }
 
     #[test]
     fn external_worker_cli_contracts_use_separate_operator_selectors() {
@@ -933,5 +967,118 @@ mod tests {
                 "backlog_worker_start",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn external_worker_handshakes_and_tool_discovery_guide_verified_completion() {
+        for (client, client_instructions) in [
+            ("OpenCode Worker pilot", OPENCODE_WORKER_INSTRUCTIONS),
+            (
+                "Antigravity Desktop Worker pilot",
+                ANTIGRAVITY_WORKER_INSTRUCTIONS,
+            ),
+        ] {
+            let (server, mut stream) = tokio::io::duplex(64 * 1024);
+            let serving = tokio::spawn(async move {
+                WorkerDiscoveryFixture(client_instructions)
+                    .serve(tokio::io::split(server))
+                    .await
+                    .unwrap()
+                    .waiting()
+                    .await
+                    .unwrap();
+            });
+            stream
+                .write_all(
+                    concat!(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}"#,
+                        "\n",
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                        "\n",
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+                        "\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut replies = BufReader::new(stream).lines();
+            let [initialized, discovery]: [Value; 2] =
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    let initialized = replies.next_line().await.unwrap().unwrap();
+                    let discovery = replies.next_line().await.unwrap().unwrap();
+                    [
+                        serde_json::from_str(&initialized).unwrap(),
+                        serde_json::from_str(&discovery).unwrap(),
+                    ]
+                })
+                .await
+                .unwrap();
+            assert_eq!(initialized["id"], 1);
+            let instructions = initialized["result"]["instructions"].as_str().unwrap();
+            assert!(instructions.starts_with(client));
+            assert!(instructions.ends_with(NATIVE_CHAT_PROJECT_POLICY));
+            for required in [
+                "original validated receipt confirms durable Done",
+                "short assistant message in this same chat in the user's language",
+                "original backlog item and revision",
+                "summarize only delivery facts in that receipt",
+                "If a reply is lost, reconcile the original receipt in the verified chat",
+                "If completion cannot be verified, say so",
+                "Keep raw receipts, private paths and logs out of the message",
+                "Never repeat dispatch, event acknowledgement or completion just to display a message",
+            ] {
+                assert!(instructions.contains(required), "{client}: {required}");
+            }
+            assert_eq!(discovery["id"], 2);
+            let complete = discovery["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "backlog_worker_complete")
+                .unwrap();
+            assert_completion_tool(complete, client);
+            drop(replies);
+            tokio::time::timeout(Duration::from_secs(3), serving)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    fn assert_completion_tool(tool: &Value, client: &str) {
+        let description = tool["description"].as_str().unwrap();
+        for required in [
+            "After independent semantic acceptance",
+            "original validated receipt to confirm Done",
+            "short assistant message in this same chat",
+            "If completion cannot be verified, say so",
+            "Do not repeat completion just to display a message",
+        ] {
+            assert!(description.contains(required), "{client}: {required}");
+        }
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false);
+        let fields = schema["properties"].as_object().unwrap();
+        let required = schema["required"].as_array().unwrap();
+        let expected = [
+            "acceptance_evidence",
+            "acceptance_note",
+            "command_key",
+            "execution_ref",
+            "expected_delivery_digest",
+            "expected_result_digest",
+            "expected_revision",
+            "item_id",
+        ];
+        assert_eq!(fields.len(), expected.len());
+        assert_eq!(required.len(), expected.len());
+        for field in expected {
+            assert!(fields.contains_key(field), "{client}: {field}");
+            assert!(
+                required.iter().any(|value| value == field),
+                "{client}: {field}"
+            );
+        }
     }
 }

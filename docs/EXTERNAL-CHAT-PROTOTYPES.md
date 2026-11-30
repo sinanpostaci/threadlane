@@ -130,7 +130,8 @@ observation and Codex navigation.
    the task's acceptance condition separately, then record one Done using
    the returned result and delivery digests. A recorded failure or cancellation
    remains Blocked and cannot complete. When a chat returns after a missed
-   result, read its original receipt and result.
+   result, read its original receipt and result. [Confirm completion in the
+   original chat](#confirm-worker-completion-in-the-original-chat).
 
 The adapter leaves the OpenCode local HTTP password out of the supervised
 Worker host environment. OpenCode can be closed while a Worker finishes.
@@ -354,7 +355,22 @@ delivery and check the acceptance condition independently. Record Done only
 through `backlog_worker_complete` with the original execution reference,
 current item revision and verified result and delivery digests. Use the exact
 completion receipt to reconcile a missed reply. An unclear Worker outcome
-requires original-receipt recovery before any new start.
+requires original-receipt recovery before any new start. [Confirm completion
+in the original chat](#confirm-worker-completion-in-the-original-chat).
+
+## Confirm Worker completion in the original chat
+
+For either external Worker pilot, the Coworker finishes in the original chat
+with a short assistant message in the user's language after the original
+validated receipt confirms durable Done. State Done, summarize the verified
+delivery, and give the original backlog item and revision. Use only facts in
+that receipt. Keep raw receipts, private paths and logs out of the message.
+
+If a reply is lost, reconcile the original receipt in the verified chat. If
+completion cannot be verified, say so. Generic tool rows in OpenCode Desktop
+2.4.2 can show the call and its arguments while the result remains in the
+transcript. Never repeat dispatch, event acknowledgement or completion just
+to display a message.
 
 ## Acceptance status
 
