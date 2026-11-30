@@ -197,7 +197,11 @@ impl std::fmt::Debug for ApprovedHostEffectGuard {
 /// The returned guard lives through submission and any immediately attached host
 /// receipt. The provider's lifetime and subsequent read-only snapshots remain outside it.
 #[derive(Clone)]
-pub struct ApprovedHostEffectFence(Arc<EffectFenceAcquire>);
+pub struct ApprovedHostEffectFence {
+    acquire: Arc<EffectFenceAcquire>,
+    #[cfg(target_os = "linux")]
+    antigravity_scope: Option<threadlane::external_clients::AntigravityHostEffectScope>,
+}
 
 impl ApprovedHostEffectFence {
     /// Wraps a trusted fail-closed acquisition routine for one external scope.
@@ -206,16 +210,30 @@ impl ApprovedHostEffectFence {
         G: Send + 'static,
         F: Fn() -> Result<G, HostError> + Send + Sync + 'static,
     {
-        Self(Arc::new(move || {
-            acquire().map(|guard| ApprovedHostEffectGuard {
-                _guard: Box::new(guard),
-            })
-        }))
+        Self {
+            acquire: Arc::new(move || {
+                acquire().map(|guard| ApprovedHostEffectGuard {
+                    _guard: Box::new(guard),
+                })
+            }),
+            #[cfg(target_os = "linux")]
+            antigravity_scope: None,
+        }
+    }
+
+    /// Carries the origin through authenticated IPC for a second host-side effect cut.
+    #[cfg(target_os = "linux")]
+    pub fn with_antigravity_scope(
+        mut self,
+        scope: threadlane::external_clients::AntigravityHostEffectScope,
+    ) -> Self {
+        self.antigravity_scope = Some(scope);
+        self
     }
 
     /// Acquires authorization and holds the returned guard for the effect window.
     pub fn acquire(&self) -> Result<ApprovedHostEffectGuard, HostError> {
-        (self.0)()
+        (self.acquire)()
     }
 }
 
@@ -359,6 +377,51 @@ impl ApprovedHostClient {
             .as_ref()
             .map(ApprovedHostEffectFence::acquire)
             .transpose()
+    }
+
+    fn effect_client(&self, client: &threadlane::ScopedClient) -> threadlane::ScopedClient {
+        #[cfg(target_os = "linux")]
+        if let Some(scope) = self
+            .effect_fence
+            .as_ref()
+            .and_then(|fence| fence.antigravity_scope.as_ref())
+        {
+            return client.clone().with_antigravity_scope(scope.clone());
+        }
+        client.clone()
+    }
+
+    fn effect_error(&self, error: threadlane::Error) -> HostError {
+        #[cfg(target_os = "linux")]
+        if self
+            .effect_fence
+            .as_ref()
+            .is_some_and(|fence| fence.antigravity_scope.is_some())
+        {
+            match &error {
+                threadlane::Error::Transport(_) | threadlane::Error::Json(_) => {
+                    return HostError::Io {
+                        operation: "antigravity_host_effect_outcome_unknown".to_owned(),
+                        reason: "The submitted host operation may have taken effect".to_owned(),
+                    };
+                }
+                threadlane::Error::Remote(api)
+                    if api
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("field"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("external_identity") =>
+                {
+                    return HostError::validation(
+                        "external_identity",
+                        "The verified Antigravity scope is unavailable for this host effect",
+                    );
+                }
+                _ => {}
+            }
+        }
+        error.into()
     }
 
     /// Returns the caller's authoritative control-plane `binding_id`.
@@ -1534,14 +1597,15 @@ impl ApprovedHostClient {
             intent,
         )?;
 
-        let started = session
-            .scoped_client
+        let started = self
+            .effect_client(&session.scoped_client)
             .start_worker(
                 recorded_intent.command_key.clone(),
                 recorded_intent.profile_id.clone(),
                 dispatch.instruction.clone(),
             )
-            .await?;
+            .await
+            .map_err(|error| self.effect_error(error))?;
 
         verify_post_dispatch_worker_snapshot(
             &started.binding_id,
@@ -2765,15 +2829,16 @@ impl ApprovedHostClient {
         );
 
         let effect = self.acquire_effect_fence()?;
-        let cancelled = session
-            .scoped_client
+        let cancelled = self
+            .effect_client(&session.scoped_client)
             .cancel_worker(
                 cancel_key,
                 receipt.run_id.clone(),
                 expected_revision,
                 reason,
             )
-            .await?;
+            .await
+            .map_err(|error| self.effect_error(error))?;
         drop(effect);
 
         let live_worker = match session
@@ -4181,14 +4246,15 @@ impl ApprovedHostClient {
 
         let session = self.verify_active_ready_session(approval_id).await?;
         let effect = self.acquire_effect_fence()?;
-        let batch = session
-            .scoped_client
+        let batch = self
+            .effect_client(&session.scoped_client)
             .pull_events_bounded(
                 after_seq,
                 Some(resolved_limit),
                 APPROVED_EVENT_BATCH_MAX_BYTES,
             )
-            .await?;
+            .await
+            .map_err(|error| self.effect_error(error))?;
         drop(effect);
 
         if batch.binding_id != session.live_binding.binding_id {
@@ -4224,10 +4290,11 @@ impl ApprovedHostClient {
         );
 
         let effect = self.acquire_effect_fence()?;
-        let ack = session
-            .scoped_client
+        let ack = self
+            .effect_client(&session.scoped_client)
             .ack_events(command_key, batch_id)
-            .await?;
+            .await
+            .map_err(|error| self.effect_error(error))?;
         drop(effect);
 
         if ack.binding_id != session.live_binding.binding_id {

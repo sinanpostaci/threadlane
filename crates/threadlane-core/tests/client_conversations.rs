@@ -1,6 +1,7 @@
 use threadlane_core::client_conversations::{
-    external_execution_owner, is_external_execution_owner, AntigravityConversationKey,
-    AntigravityHookEvent, AntigravityObservation, OpenCodeConversationKey,
+    antigravity_execution_owner, external_execution_owner, is_external_execution_owner,
+    AntigravityConversationKey, AntigravityHookEvent, AntigravityObservation,
+    OpenCodeConversationKey,
 };
 use threadlane_core::{
     BacklogItemKind, Command, Core, NewBacklogItem, WakeupStatus, WorkerBacklogAuthority,
@@ -178,7 +179,7 @@ fn app_enrollment_requires_verified_exact_observation_and_hides_external_owner()
     let binding = core.enroll_antigravity_conversation(&key).unwrap();
     assert_eq!(core.enroll_antigravity_conversation(&key).unwrap(), binding);
     let owner = core.worker_receipt_owner(&binding).unwrap();
-    assert_eq!(owner, external_execution_owner(&binding).unwrap());
+    assert_eq!(owner, antigravity_execution_owner(&binding).unwrap());
     assert!(is_external_execution_owner(&owner));
     assert!(core.list_bindings().unwrap().is_empty());
 

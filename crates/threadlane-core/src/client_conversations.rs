@@ -304,15 +304,17 @@ impl Core {
     pub fn worker_receipt_owner(&self, binding_id: &str) -> Result<String, CoreError> {
         let binding = self.get_binding(binding_id)?;
         if binding.thread_uuid == format!("{EXTERNAL_THREAD_PREFIX}{binding_id}") {
-            let mapped = if let Some(key) = self.bound_antigravity_conversation(binding_id)? {
-                self.resolve_antigravity_conversation(&key)?.as_deref() == Some(binding_id)
-            } else {
-                self.conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM client_conversation_bindings_v1 WHERE binding_id = ?1)",
-                    [binding_id],
-                    |row| row.get(0),
-                )?
-            };
+            if let Some(key) = self.bound_antigravity_conversation(binding_id)? {
+                if self.resolve_antigravity_conversation(&key)?.as_deref() == Some(binding_id) {
+                    return antigravity_execution_owner(binding_id);
+                }
+                return Err(invalid("binding_id", "Antigravity binding is unavailable"));
+            }
+            let mapped: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM client_conversation_bindings_v1 WHERE binding_id = ?1)",
+                [binding_id],
+                |row| row.get(0),
+            )?;
             if !mapped {
                 return Err(invalid(
                     "binding_id",
@@ -383,6 +385,21 @@ fn create_external_binding(tx: &Transaction<'_>, label: &str) -> Result<String, 
         params![binding_id, sentinel],
     )?;
     Ok(binding_id)
+}
+
+/// Rechecks exact enrollment for an approved-host effect using a bounded read-only query.
+pub fn verify_antigravity_binding_readonly(
+    database: &std::path::Path,
+    key: &AntigravityConversationKey,
+    binding_id: &str,
+) -> Result<bool, CoreError> {
+    validate_antigravity_key(key)?;
+    let conn = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    Ok(verified_antigravity_binding(&conn, key)?.as_deref() == Some(binding_id))
 }
 
 fn verified_antigravity_binding(
@@ -508,6 +525,15 @@ fn validate_opencode_key(key: &OpenCodeConversationKey) -> Result<(), CoreError>
 
 /// Derives the internal execution owner of an external binding.
 pub fn external_execution_owner(binding_id: &str) -> Result<String, CoreError> {
+    execution_owner(binding_id, b"tlex")
+}
+
+/// Derives the reserved Worker owner of an Antigravity Desktop binding.
+pub fn antigravity_execution_owner(binding_id: &str) -> Result<String, CoreError> {
+    execution_owner(binding_id, b"tlag")
+}
+
+fn execution_owner(binding_id: &str, tag: &[u8; 4]) -> Result<String, CoreError> {
     let id = binding_id
         .strip_prefix("bnd_")
         .and_then(|suffix| uuid::Uuid::parse_str(suffix).ok())
@@ -516,15 +542,22 @@ pub fn external_execution_owner(binding_id: &str) -> Result<String, CoreError> {
     let mut bytes = *id.as_bytes();
     // Reserved version-8 UUID namespace for external Worker receipt owners.
     // The tag is explicitly rejected by native navigation and observer surfaces.
-    bytes[..4].copy_from_slice(b"tlex");
+    bytes[..4].copy_from_slice(tag);
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
     Ok(uuid::Uuid::from_bytes(bytes).to_string())
 }
 
 /// Whether a scope is reserved for external execution and must not be exposed as a Codex thread.
 pub fn is_external_execution_owner(value: &str) -> bool {
+    is_antigravity_execution_owner(value)
+        || uuid::Uuid::parse_str(value)
+            .is_ok_and(|id| id.as_bytes().starts_with(b"tlex") && id.get_version_num() == 8)
+}
+
+/// Whether an approval belongs to the Antigravity Desktop Worker route.
+pub fn is_antigravity_execution_owner(value: &str) -> bool {
     uuid::Uuid::parse_str(value)
-        .is_ok_and(|id| id.as_bytes().starts_with(b"tlex") && id.get_version_num() == 8)
+        .is_ok_and(|id| id.as_bytes().starts_with(b"tlag") && id.get_version_num() == 8)
 }
 
 pub(crate) fn is_external_thread_ref(value: &str) -> bool {

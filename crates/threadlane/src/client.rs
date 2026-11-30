@@ -112,6 +112,8 @@ impl SupervisorClient {
         Ok(ScopedClient {
             client: self,
             binding_id,
+            #[cfg(target_os = "linux")]
+            antigravity_scope: None,
         })
     }
 
@@ -409,6 +411,8 @@ impl SupervisorClient {
 pub struct ScopedClient {
     client: SupervisorClient,
     binding_id: String,
+    #[cfg(target_os = "linux")]
+    antigravity_scope: Option<crate::external_clients::AntigravityHostEffectScope>,
 }
 
 impl ScopedClient {
@@ -444,8 +448,32 @@ impl ScopedClient {
         self.client.state_dir()
     }
 
+    /// Carries the verified Antigravity origin to the approved host's mutation turn.
+    #[cfg(target_os = "linux")]
+    pub fn with_antigravity_scope(
+        mut self,
+        scope: crate::external_clients::AntigravityHostEffectScope,
+    ) -> Self {
+        self.antigravity_scope = Some(scope);
+        self
+    }
+
     /// Executes a [`ScopedRequest`] on the fixed binding.
     pub async fn execute(&self, request: &ScopedRequest) -> Result<ScopedResponse, Error> {
+        #[cfg(target_os = "linux")]
+        if let Some(scope) = &self.antigravity_scope {
+            if request.is_mutating() {
+                let command = crate::protocol::AntigravityHostCommand {
+                    scope: scope.clone(),
+                    request: request.clone(),
+                };
+                let path = format!("/v1/bindings/{}/antigravity-command", self.binding_id);
+                return self
+                    .client
+                    .send_json(Method::POST, &path, Some(&command))
+                    .await;
+            }
+        }
         self.client.execute_scoped(&self.binding_id, request).await
     }
 

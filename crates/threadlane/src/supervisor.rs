@@ -977,6 +977,10 @@ fn build_router(state: Arc<SharedState>) -> Router {
     #[cfg(target_os = "linux")]
     let router = router
         .route(
+            "/v1/bindings/{binding_id}/antigravity-command",
+            post(handle_antigravity_host_command),
+        )
+        .route(
             crate::external_clients::OPENCODE_BINDING_PATH,
             post(handle_opencode_conversation),
         )
@@ -1394,6 +1398,81 @@ async fn handle_scoped_command(
 ) -> Result<Json<ScopedResponse>, (StatusCode, Json<ApiError>)> {
     verify_bearer_auth(&headers, &state.token)?;
     let req: ScopedRequest = parse_json_body(body)?;
+    execute_scoped_command(
+        &state,
+        &binding_id,
+        req,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_antigravity_host_command(
+    State(state): State<Arc<SharedState>>,
+    headers: HeaderMap,
+    AxumPath(binding_id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<ScopedResponse>, (StatusCode, Json<ApiError>)> {
+    verify_bearer_auth(&headers, &state.token)?;
+    let command: crate::protocol::AntigravityHostCommand = parse_json_body(body)?;
+    execute_scoped_command(&state, &binding_id, command.request, Some(command.scope)).await
+}
+
+#[cfg(target_os = "linux")]
+fn lock_antigravity_host_effect(
+    state: &SharedState,
+    binding_id: &str,
+    request: &ScopedRequest,
+    scope: Option<&crate::external_clients::AntigravityHostEffectScope>,
+) -> Result<Option<crate::external_clients::AntigravityScopeFence>, (StatusCode, Json<ApiError>)> {
+    use threadlane_core::client_conversations::is_antigravity_execution_owner;
+
+    let owner = state
+        .host_control
+        .as_ref()
+        .filter(|owner| is_antigravity_execution_owner(&owner.thread_uuid));
+    if scope.is_none() && (owner.is_none() || !request.is_mutating()) {
+        return Ok(None);
+    }
+    let refusal = || {
+        (
+            StatusCode::FORBIDDEN,
+            Json(ApiError::with_details(
+                ErrorCode::ValidationFailed,
+                "The verified Antigravity scope is unavailable for this host effect",
+                serde_json::json!({"field": "external_identity"}),
+            )),
+        )
+    };
+    let owner = owner
+        .filter(|owner| owner.session_binding_id == binding_id)
+        .ok_or_else(refusal)?;
+    if !matches!(
+        request,
+        ScopedRequest::StartWorker { .. }
+            | ScopedRequest::CancelWorker { .. }
+            | ScopedRequest::PullEventsBounded { .. }
+            | ScopedRequest::AckEvents { .. }
+    ) {
+        return Err(refusal());
+    }
+    scope
+        .ok_or_else(refusal)?
+        .acquire(owner)
+        .map(Some)
+        .map_err(|_| refusal())
+}
+
+async fn execute_scoped_command(
+    state: &Arc<SharedState>,
+    binding_id: &str,
+    req: ScopedRequest,
+    #[cfg(target_os = "linux")] antigravity_scope: Option<
+        crate::external_clients::AntigravityHostEffectScope,
+    >,
+) -> Result<Json<ScopedResponse>, (StatusCode, Json<ApiError>)> {
     let may_schedule = req.may_affect_scheduling();
 
     let now = current_time_ms();
@@ -1402,7 +1481,10 @@ async fn handle_scoped_command(
     let response = {
         let mut access = state.acquire_for_request().await?;
         #[cfg(target_os = "linux")]
-        let _scope_fence = lock_antigravity_binding(&state, access.core_mut(), &binding_id)?;
+        let _host_effect =
+            lock_antigravity_host_effect(state, binding_id, &req, antigravity_scope.as_ref())?;
+        #[cfg(target_os = "linux")]
+        let _scope_fence = lock_antigravity_binding(state, access.core_mut(), binding_id)?;
         if req.is_mutating() {
             state.ensure_not_stopping()?;
         }
@@ -1418,7 +1500,7 @@ async fn handle_scoped_command(
             let report = access
                 .core_mut()
                 .tick(now)
-                .map_err(|err| map_core_error(&state, "demo tick persistence failed", err))?;
+                .map_err(|err| map_core_error(state, "demo tick persistence failed", err))?;
             if report.emitted_events > 0 {
                 notify_worker = true;
             }
@@ -1428,16 +1510,16 @@ async fn handle_scoped_command(
             ScopedRequest::Status => {
                 let binding = access
                     .core_mut()
-                    .get_binding(&binding_id)
-                    .map_err(|err| map_core_error(&state, "status get_binding failed", err))?;
+                    .get_binding(binding_id)
+                    .map_err(|err| map_core_error(state, "status get_binding failed", err))?;
                 let wakeup = access
                     .core_mut()
-                    .get_wakeup(&binding_id)
-                    .map_err(|err| map_core_error(&state, "status get_wakeup failed", err))?;
+                    .get_wakeup(binding_id)
+                    .map_err(|err| map_core_error(state, "status get_wakeup failed", err))?;
                 let (total_runs, active_runs, recent_runs) = access
                     .core_mut()
-                    .get_status_run_summaries(&binding_id, MAX_STATUS_RECENT_RUNS)
-                    .map_err(|err| map_core_error(&state, "status summary query failed", err))?;
+                    .get_status_run_summaries(binding_id, MAX_STATUS_RECENT_RUNS)
+                    .map_err(|err| map_core_error(state, "status summary query failed", err))?;
                 let status_resp = ScopedResponse::Status(StatusResponse::from_summary_counts(
                     binding,
                     wakeup,
@@ -1446,10 +1528,10 @@ async fn handle_scoped_command(
                     recent_runs,
                 ));
                 let serialized_len = estimate_wire_response_bytes(&status_resp)
-                    .map_err(|err| map_core_error(&state, "status serialization failed", err))?;
+                    .map_err(|err| map_core_error(state, "status serialization failed", err))?;
                 if serialized_len > MAX_COMPACT_RESPONSE_BYTES {
                     return Err(map_core_error(
-                        &state,
+                        state,
                         "status budget check failed",
                         CoreError::ResponseTooLarge {
                             size_bytes: serialized_len,
@@ -1469,7 +1551,7 @@ async fn handle_scoped_command(
                 let item = access
                     .core_mut()
                     .create_backlog_item(
-                        &binding_id,
+                        binding_id,
                         &command_key,
                         NewBacklogItem {
                             title,
@@ -1479,25 +1561,25 @@ async fn handle_scoped_command(
                         },
                         now,
                     )
-                    .map_err(|err| map_core_error(&state, "backlog_create failed", err))?;
+                    .map_err(|err| map_core_error(state, "backlog_create failed", err))?;
                 ScopedResponse::BacklogItem(item)
             }
             ScopedRequest::BacklogGet { item_id } => {
                 let item = access
                     .core_mut()
-                    .get_backlog_item(&binding_id, &item_id)
-                    .map_err(|err| map_core_error(&state, "backlog_get failed", err))?;
+                    .get_backlog_item(binding_id, &item_id)
+                    .map_err(|err| map_core_error(state, "backlog_get failed", err))?;
                 ScopedResponse::BacklogItem(item)
             }
             ScopedRequest::BacklogList { cursor, limit } => {
                 let page = access
                     .core_mut()
                     .list_backlog_items(
-                        &binding_id,
+                        binding_id,
                         cursor.as_deref(),
                         limit.unwrap_or(DEFAULT_PAGE_LIMIT),
                     )
-                    .map_err(|err| map_core_error(&state, "backlog_list failed", err))?;
+                    .map_err(|err| map_core_error(state, "backlog_list failed", err))?;
                 ScopedResponse::BacklogItemPage(page)
             }
             ScopedRequest::BacklogEdit {
@@ -1511,7 +1593,7 @@ async fn handle_scoped_command(
                 let item = access
                     .core_mut()
                     .edit_backlog_item(
-                        &binding_id,
+                        binding_id,
                         &command_key,
                         &item_id,
                         expected_revision,
@@ -1522,7 +1604,7 @@ async fn handle_scoped_command(
                         },
                         now,
                     )
-                    .map_err(|err| map_core_error(&state, "backlog_edit failed", err))?;
+                    .map_err(|err| map_core_error(state, "backlog_edit failed", err))?;
                 ScopedResponse::BacklogItem(item)
             }
             ScopedRequest::BacklogBlock {
@@ -1534,14 +1616,14 @@ async fn handle_scoped_command(
                 let item = access
                     .core_mut()
                     .block_backlog_item(
-                        &binding_id,
+                        binding_id,
                         &command_key,
                         &item_id,
                         expected_revision,
                         &reason,
                         now,
                     )
-                    .map_err(|err| map_core_error(&state, "backlog_block failed", err))?;
+                    .map_err(|err| map_core_error(state, "backlog_block failed", err))?;
                 ScopedResponse::BacklogItem(item)
             }
             ScopedRequest::BacklogStart {
@@ -1551,8 +1633,8 @@ async fn handle_scoped_command(
             } => {
                 let item = access
                     .core_mut()
-                    .start_backlog_item(&binding_id, &command_key, &item_id, expected_revision, now)
-                    .map_err(|err| map_core_error(&state, "backlog_start failed", err))?;
+                    .start_backlog_item(binding_id, &command_key, &item_id, expected_revision, now)
+                    .map_err(|err| map_core_error(state, "backlog_start failed", err))?;
                 ScopedResponse::BacklogItem(item)
             }
             ScopedRequest::BacklogComplete {
@@ -1565,7 +1647,7 @@ async fn handle_scoped_command(
                 let item = access
                     .core_mut()
                     .complete_backlog_item(
-                        &binding_id,
+                        binding_id,
                         &command_key,
                         &item_id,
                         expected_revision,
@@ -1573,7 +1655,7 @@ async fn handle_scoped_command(
                         &evidence,
                         now,
                     )
-                    .map_err(|err| map_core_error(&state, "backlog_complete failed", err))?;
+                    .map_err(|err| map_core_error(state, "backlog_complete failed", err))?;
                 ScopedResponse::BacklogItem(item)
             }
             ScopedRequest::BacklogHistory {
@@ -1584,12 +1666,12 @@ async fn handle_scoped_command(
                 let page = access
                     .core_mut()
                     .list_backlog_history(
-                        &binding_id,
+                        binding_id,
                         &item_id,
                         cursor.as_deref(),
                         limit.unwrap_or(DEFAULT_PAGE_LIMIT),
                     )
-                    .map_err(|err| map_core_error(&state, "backlog_history failed", err))?;
+                    .map_err(|err| map_core_error(state, "backlog_history failed", err))?;
                 ScopedResponse::BacklogHistory(page)
             }
             ScopedRequest::StartWorker {
@@ -1597,9 +1679,10 @@ async fn handle_scoped_command(
                 profile_id,
                 instruction,
             } => {
-                let _ = access.core_mut().get_binding(&binding_id).map_err(|err| {
-                    map_core_error(&state, "start_worker get_binding failed", err)
-                })?;
+                let _ = access
+                    .core_mut()
+                    .get_binding(binding_id)
+                    .map_err(|err| map_core_error(state, "start_worker get_binding failed", err))?;
 
                 let Some(workers_cfg) = &state.workers else {
                     return Err((
@@ -1622,7 +1705,7 @@ async fn handle_scoped_command(
                     ));
                 };
 
-                if !profile.allowed_binding_ids.contains(&binding_id) {
+                if !profile.allowed_binding_ids.contains(binding_id) {
                     return Err((
                         StatusCode::FORBIDDEN,
                         Json(ApiError::with_details(
@@ -1672,26 +1755,26 @@ async fn handle_scoped_command(
                 };
                 let output = access
                     .core_mut()
-                    .execute(&binding_id, cmd)
-                    .map_err(|err| map_core_error(&state, "start_worker execution failed", err))?;
+                    .execute(binding_id, cmd)
+                    .map_err(|err| map_core_error(state, "start_worker execution failed", err))?;
                 ScopedResponse::from(output)
             }
             ScopedRequest::GetWorkerPresence { run_id } => {
                 let worker = access
                     .core_mut()
-                    .get_worker(&binding_id, &run_id)
+                    .get_worker(binding_id, &run_id)
                     .map_err(|err| {
-                        map_core_error(&state, "worker presence get_worker failed", err)
+                        map_core_error(state, "worker presence get_worker failed", err)
                     })?;
                 drop(access);
-                let presence = state.resolve_worker_presence(&binding_id, worker).await?;
+                let presence = state.resolve_worker_presence(binding_id, worker).await?;
                 let response = ScopedResponse::WorkerPresence(presence);
                 let serialized_len = estimate_wire_response_bytes(&response).map_err(|err| {
-                    map_core_error(&state, "worker presence serialization failed", err)
+                    map_core_error(state, "worker presence serialization failed", err)
                 })?;
                 if serialized_len > MAX_COMPACT_RESPONSE_BYTES {
                     return Err(map_core_error(
-                        &state,
+                        state,
                         "worker presence budget check failed",
                         CoreError::ResponseTooLarge {
                             size_bytes: serialized_len,
@@ -1706,9 +1789,10 @@ async fn handle_scoped_command(
                 let cmd = other_req
                     .into_core_command(now)
                     .expect("non-status/start_worker request converts to core Command");
-                let output = access.core_mut().execute(&binding_id, cmd).map_err(|err| {
-                    map_core_error(&state, "scoped command execution failed", err)
-                })?;
+                let output = access
+                    .core_mut()
+                    .execute(binding_id, cmd)
+                    .map_err(|err| map_core_error(state, "scoped command execution failed", err))?;
                 let resp = ScopedResponse::from(output);
                 if is_cancel_worker {
                     if let ScopedResponse::Worker(ref snapshot) = resp {
@@ -4673,3 +4757,7 @@ mod tests {
         handle.shutdown().await;
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "supervisor/antigravity_host_tests.rs"]
+mod antigravity_host_tests;

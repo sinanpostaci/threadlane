@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use threadlane_core::client_conversations::{
-    external_execution_owner, valid_antigravity_conversation, AntigravityConversationKey,
+    antigravity_execution_owner, valid_antigravity_conversation, AntigravityConversationKey,
     AntigravityHookEvent, AntigravityObservation,
 };
 
@@ -279,6 +279,11 @@ impl VerifiedAntigravityScope {
         &self.binding_id
     }
 
+    /// Produces the trusted origin claim for the separate approved host request.
+    pub fn host_effect_scope(&self) -> super::AntigravityHostEffectScope {
+        super::AntigravityHostEffectScope::new(&self.generation, &self.key, &self.binding_id)
+    }
+
     /// Reserved internal UUID used by the existing approval and Worker receipt envelopes.
     pub fn authority_owner(&self) -> &str {
         &self.authority_owner
@@ -401,7 +406,7 @@ impl AntigravityAdapter {
         let binding_id = response.binding_id.ok_or_else(|| {
             Error::Transport("verified Antigravity App conversation is not enrolled".into())
         })?;
-        let authority_owner = external_execution_owner(&binding_id)
+        let authority_owner = antigravity_execution_owner(&binding_id)
             .map_err(|_| antigravity_identity::unverified())?;
         let scope = VerifiedAntigravityScope {
             key,

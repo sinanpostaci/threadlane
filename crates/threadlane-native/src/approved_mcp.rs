@@ -668,6 +668,14 @@ pub fn map_host_error_to_mcp(err: &HostError) -> (&'static str, &'static str) {
                 "Approved host runtime rejected the operation.",
             ),
         },
+        HostError::Io { operation, .. }
+            if operation == "antigravity_host_effect_outcome_unknown" =>
+        {
+            (
+                "external_effect_outcome_unknown",
+                "The submitted operation may have taken effect. Reconcile the original receipt through a verified scope before taking another action.",
+            )
+        }
         HostError::Io { .. } => (
             "io_error",
             "Filesystem I/O error occurred while accessing approved host state.",

@@ -373,6 +373,10 @@ impl WorkerBacklogError {
                 "host_not_ready",
                 "The approved host session is not ready for this Worker backlog operation.",
             ),
+            "external_effect_outcome_unknown" => Self::new(
+                "external_effect_outcome_unknown",
+                "The submitted operation may have taken effect. Reconcile the original receipt through a verified scope before taking another action.",
+            ),
             "external_identity_unavailable" => Self::new(
                 "external_identity_unavailable",
                 "The verified external conversation identity changed.",
@@ -1726,9 +1730,17 @@ impl WorkerBacklogService {
         if let Err(result) = start_result {
             return Err(WorkerBacklogError::from_tool_result(result));
         }
-        post_dispatch_recheck
+        if let Err(error) = post_dispatch_recheck
             .take()
-            .expect("post-dispatch recheck must be available")()?;
+            .expect("post-dispatch recheck must be available")()
+        {
+            if external_admission.is_some_and(|admission| admission.effect_fence().is_some()) {
+                return Err(WorkerBacklogError::from_code(
+                    "external_effect_outcome_unknown",
+                ));
+            }
+            return Err(error);
+        }
 
         let snapshot = client
             .get_task_live_or_stopped(&record.approval_id, &task.task_id)

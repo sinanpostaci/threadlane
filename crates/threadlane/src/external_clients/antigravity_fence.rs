@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use threadlane_core::client_conversations::{
     valid_antigravity_conversation, AntigravityConversationKey,
@@ -110,6 +111,8 @@ pub(crate) async fn drain_scope_for_revocation(file: File) -> Result<Antigravity
     .map_err(|_| scope_unavailable())?
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct StateGeneration {
     directory: PathBuf,
     directory_id: (u64, u64),
@@ -133,6 +136,77 @@ impl StateGeneration {
             return Err(unverified());
         }
         Ok(())
+    }
+}
+
+/// Origin of a verified Antigravity request submitted to the separate approved host.
+///
+/// The host treats the wire value as a claim and independently rechecks the exact
+/// frozen owner, backing store, enrollment and revocation in its mutation turn.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityHostEffectScope {
+    generation: StateGeneration,
+    key: AntigravityConversationKey,
+    binding_id: String,
+}
+
+impl std::fmt::Debug for AntigravityHostEffectScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AntigravityHostEffectScope")
+    }
+}
+
+impl AntigravityHostEffectScope {
+    pub(super) fn new(
+        generation: &StateGeneration,
+        key: &AntigravityConversationKey,
+        binding_id: &str,
+    ) -> Self {
+        Self {
+            generation: generation.clone(),
+            key: key.clone(),
+            binding_id: binding_id.to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        state_dir: &Path,
+        key: &AntigravityConversationKey,
+        binding_id: &str,
+    ) -> Self {
+        Self::new(
+            &StateGeneration::capture(state_dir).unwrap(),
+            key,
+            binding_id,
+        )
+    }
+
+    pub(crate) fn acquire(
+        &self,
+        owner: &crate::protocol::HostControlConfig,
+    ) -> Result<AntigravityScopeFence, Error> {
+        use threadlane_core::client_conversations::{
+            antigravity_execution_owner, verify_antigravity_binding_readonly,
+        };
+
+        if owner.control_binding_id != self.binding_id
+            || antigravity_execution_owner(&self.binding_id).map_err(|_| unverified())?
+                != owner.thread_uuid
+        {
+            return Err(unverified());
+        }
+        self.generation.recheck()?;
+        let fence = ScopeFencePath::new(&self.generation.directory, &self.key)?.lock_live()?;
+        let database = self.generation.directory.join(DATABASE_FILENAME);
+        if !verify_antigravity_binding_readonly(&database, &self.key, &self.binding_id)
+            .map_err(|_| unverified())?
+        {
+            return Err(unverified());
+        }
+        self.generation.recheck()?;
+        Ok(fence)
     }
 }
 

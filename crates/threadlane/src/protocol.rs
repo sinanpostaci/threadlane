@@ -109,6 +109,14 @@ impl StatusResponse {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AntigravityHostCommand {
+    pub(crate) scope: crate::external_clients::AntigravityHostEffectScope,
+    pub(crate) request: ScopedRequest,
+}
+
 /// Binding-scoped operation request accepted by the supervisor for CLI `call` and MCP tools.
 ///
 /// Does not accept `binding_id`, `thread_uuid`, or `now_ms` in the payload: the target binding

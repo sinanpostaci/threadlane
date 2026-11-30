@@ -269,11 +269,15 @@ impl ClientAdapter {
             (Self::Antigravity(adapter), VerifiedScope::Antigravity(scope)) => {
                 let adapter = adapter.clone();
                 let scope = scope.clone();
-                Ok(Some(ApprovedHostEffectFence::new(move || {
-                    adapter
-                        .lock_scope(&scope)
-                        .map_err(|_| antigravity_scope_error())
-                })))
+                let host_scope = scope.host_effect_scope();
+                Ok(Some(
+                    ApprovedHostEffectFence::new(move || {
+                        adapter
+                            .lock_scope(&scope)
+                            .map_err(|_| antigravity_scope_error())
+                    })
+                    .with_antigravity_scope(host_scope),
+                ))
             }
             _ => Err(antigravity_scope_error()),
         }
@@ -571,6 +575,7 @@ impl WorkerMcp {
         &self,
         scope: &VerifiedScope,
         snapshot: TaskStateSnapshot,
+        follows_effect: bool,
     ) -> Result<CallToolResult, ErrorData> {
         self.output(
             scope,
@@ -582,6 +587,7 @@ impl WorkerMcp {
                 "worker_id": snapshot.worker_id,
                 "worker": snapshot.worker,
             }),
+            follows_effect,
         )
     }
 
@@ -589,10 +595,20 @@ impl WorkerMcp {
         &self,
         scope: &VerifiedScope,
         value: T,
+        follows_effect: bool,
     ) -> Result<CallToolResult, ErrorData> {
         let result = output(scope, value)?;
         // Serialize before the final authorization cut so a superseded call releases no data.
-        let _effect = self.adapter.hold_effect_fence(scope).map_err(host_error)?;
+        let _effect = self.adapter.hold_effect_fence(scope).map_err(|error| {
+            if follows_effect {
+                ErrorData::internal_error(
+                    "The submitted operation may have taken effect. Reconcile the original receipt through a verified scope before taking another action.",
+                    Some(json!({"code": "external_effect_outcome_unknown"})),
+                )
+            } else {
+                host_error(error)
+            }
+        })?;
         Ok(result)
     }
 }
@@ -647,7 +663,7 @@ impl WorkerMcp {
                 }
                 GuardedDispatchError::Host(err) => host_error(err),
             })?;
-        self.output(&scope, outcome)
+        self.output(&scope, outcome, true)
     }
 
     #[tool(description = "Reconcile only the original Worker execution in the verified chat.")]
@@ -667,7 +683,7 @@ impl WorkerMcp {
             )
             .await
             .map_err(worker_error)?;
-        self.output(&scope, outcome)
+        self.output(&scope, outcome, true)
     }
 
     #[tool(
@@ -690,7 +706,7 @@ impl WorkerMcp {
             .get_task_live_or_stopped(&params.approval_id, &params.task_id)
             .await
             .map_err(host_error)?;
-        self.task_output(&scope, task)
+        self.task_output(&scope, task, false)
     }
 
     #[tool(
@@ -713,7 +729,7 @@ impl WorkerMcp {
             .inspect_task_delivery(&params.approval_id, &params.task_id)
             .await
             .map_err(host_error)?;
-        self.output(&scope, delivery)
+        self.output(&scope, delivery, false)
     }
 
     #[tool(
@@ -735,7 +751,7 @@ impl WorkerMcp {
             )
             .await
             .map_err(worker_error)?;
-        self.output(&scope, outcome)
+        self.output(&scope, outcome, true)
     }
 
     #[tool(
@@ -757,7 +773,7 @@ impl WorkerMcp {
             )
             .await
             .map_err(worker_error)?;
-        self.output(&scope, outcome)
+        self.output(&scope, outcome, true)
     }
 
     #[tool(
@@ -774,7 +790,7 @@ impl WorkerMcp {
             .pull_events(&params.approval_id, params.after_seq, params.limit)
             .await
             .map_err(host_error)?;
-        self.output(&scope, batch)
+        self.output(&scope, batch, true)
     }
 
     #[tool(
@@ -791,7 +807,7 @@ impl WorkerMcp {
             .ack_events(&params.approval_id, params.batch_id)
             .await
             .map_err(host_error)?;
-        self.output(&scope, ack)
+        self.output(&scope, ack, true)
     }
 
     #[tool(
@@ -813,7 +829,7 @@ impl WorkerMcp {
             )
             .await
             .map_err(host_error)?;
-        self.task_output(&scope, outcome)
+        self.task_output(&scope, outcome, true)
     }
 }
 
