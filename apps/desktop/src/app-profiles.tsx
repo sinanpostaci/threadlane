@@ -487,7 +487,7 @@ function ProfileConfirmation({ label, tone, busy, onCancel, children }: {
   }, []);
 
   return (
-    <dialog ref={ref} role="alertdialog" aria-label={label} className="tl-profiles-callout" data-tone={tone}
+    <dialog ref={ref} aria-label={label} className="tl-profiles-callout" data-tone={tone}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) onCancel();

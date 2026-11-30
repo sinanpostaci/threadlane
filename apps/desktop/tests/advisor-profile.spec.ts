@@ -542,7 +542,7 @@ test.describe('Profile readiness and multi-role separation', () => {
     await nameInput.fill('Single Worker Unsaved Draft');
     await noWorkerRow.click();
     await expect(
-      profiles.getByRole('alertdialog', { name: 'Unsaved profile changes' })
+      profiles.getByRole('dialog', { name: 'Unsaved profile changes' })
     ).toBeVisible();
     await profiles.getByRole('button', { name: 'Stay here' }).click();
     await expect(nameInput).toHaveValue('Single Worker Unsaved Draft');

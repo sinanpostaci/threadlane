@@ -1498,6 +1498,34 @@ test.describe('Minimal chat stream, archive, scroll, and read-only backlog drawe
     await expect(page.locator('details.tl-cw-review-progress[open]')).toHaveCount(1);
   });
 
+  test('keeps an unsaved profile draft when Return or Escape closes the untouched confirmation', async ({ page }) => {
+    const controller = await installMinimal(page);
+    await sidebar(page).getByRole('button', { name: 'Profiles', exact: true }).click();
+    const profiles = page.locator('.tl-profiles');
+    const newProfile = profiles.getByRole('button', { name: 'New profile', exact: true });
+    const name = profiles.getByLabel('Profile name');
+    const draft = 'Unsaved keyboard draft';
+    await newProfile.focus();
+    await page.keyboard.press('Enter');
+    await name.fill(draft);
+    await newProfile.focus();
+
+    const prompt = profiles.getByRole('dialog', { name: 'Unsaved profile changes' });
+    for (const key of ['Enter', 'Escape']) {
+      await page.keyboard.press('Enter');
+      await expect(prompt).toBeVisible();
+      expect(await prompt.evaluate((element) => element.matches(':modal'))).toBe(true);
+      await waitForFiniteAnimations(prompt);
+      await expect(prompt.getByRole('button', { name: 'Stay here' })).toBeFocused();
+      await page.keyboard.press(key);
+      await expect(prompt).toHaveCount(0);
+      await expect(newProfile).toBeFocused();
+      await expect(name).toHaveValue(draft);
+    }
+    const registry = await controller.getRegistrySnapshot();
+    expect(registry!.profiles.map(profile => profile.name)).not.toContain(draft);
+  });
+
   test('saves, discards and deletes a disposable profile with the keyboard', async ({ page }) => {
     const controller = await installMinimal(page);
     await sidebar(page).getByRole('button', { name: 'Profiles', exact: true }).click();
@@ -1517,7 +1545,7 @@ test.describe('Minimal chat stream, archive, scroll, and read-only backlog drawe
     const originalRow = profiles.getByRole('group', { name: 'Profiles', exact: true }).getByRole('button', { name: new RegExp(original) }).first();
     await originalRow.focus();
     await page.keyboard.press('Enter');
-    const prompt = profiles.getByRole('alertdialog');
+    const prompt = profiles.getByRole('dialog');
     await expect(prompt.getByRole('button', { name: 'Stay here' })).toBeFocused();
     await page.keyboard.press('Shift+Tab');
     await expect(prompt.getByRole('button', { name: 'Discard changes' })).toBeFocused();
@@ -1567,7 +1595,7 @@ test.describe('Minimal chat stream, archive, scroll, and read-only backlog drawe
       const remove = profiles.getByRole('button', { name: /^Delete / });
       await remove.focus();
       await page.keyboard.press('Enter');
-      const confirm = profiles.getByRole('alertdialog');
+      const confirm = profiles.getByRole('dialog');
       await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeFocused();
       await page.keyboard.press('Tab');
       await expect(confirm.getByRole('button', { name: 'Delete profile' })).toBeFocused();
