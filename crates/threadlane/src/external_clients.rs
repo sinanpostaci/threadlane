@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
+use threadlane_core::backlog_worker::WorkerBacklogNoticeSnapshot;
 use threadlane_core::client_conversations::{
     AntigravityConversationKey, AntigravityObservation, OpenCodeConversationKey,
 };
@@ -27,6 +28,8 @@ pub(crate) const ANTIGRAVITY_OBSERVATION_PATH: &str =
     "/v1/operator/client-conversations/antigravity";
 pub(crate) const ANTIGRAVITY_BINDING_PATH: &str =
     "/v1/operator/client-conversations/antigravity-binding";
+pub(crate) const ANTIGRAVITY_HISTORY_PATH: &str =
+    "/v1/operator/client-conversations/antigravity-worker-history";
 
 /// Commands for explicitly selected prototype integrations with external chat clients.
 #[derive(Debug, Subcommand)]
@@ -63,6 +66,9 @@ pub enum ExternalClientCommand {
     },
     /// Serve read-only tools to the pinned Antigravity Desktop backend over stdio.
     AntigravityMcp {
+        /// Original binding from the trusted enrollment record. Enables read-only Worker recovery after restart.
+        #[arg(long)]
+        history_original_binding: Option<String>,
         /// Fixed App executable and project selection.
         #[command(flatten)]
         scope: AntigravityScope,
@@ -182,6 +188,21 @@ pub(crate) struct AntigravityBindingResponse {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AntigravityWorkerHistoryRequest {
+    pub(crate) current: AntigravityConversationKey,
+    pub(crate) original_binding_id: String,
+    pub(crate) approval_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AntigravityWorkerHistoryResponse {
+    pub(crate) original_instance: String,
+    pub(crate) receipt: Option<WorkerBacklogNoticeSnapshot>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AntigravityObservationRequest {
     Record {
@@ -227,8 +248,11 @@ pub(crate) async fn run(command: ExternalClientCommand) -> Result<(), Error> {
         } => {
             antigravity::enroll(scope, app_pid, &conversation).await?;
         }
-        ExternalClientCommand::AntigravityMcp { scope } => {
-            antigravity::serve_stdio(scope).await?;
+        ExternalClientCommand::AntigravityMcp {
+            history_original_binding,
+            scope,
+        } => {
+            antigravity::serve_stdio(scope, history_original_binding).await?;
         }
         ExternalClientCommand::AntigravityHook {
             state_dir,

@@ -9,7 +9,7 @@ in all three clients.
 | Surface | Available in the prototype | Qualification still required |
 | --- | --- | --- |
 | OpenCode 2.4.2 local server for Desktop | Explicit enrollment, read-only MCP, and an opt-in guarded Worker pilot with open-session pull and ACK. A synthetic project completed delivery with a real Codex CLI Worker. | Automatic window focus from the adapter and push to an idle, busy or closed original chat |
-| Antigravity App 2.35.2 on Linux | The original conversation enrolled, read its own status, ran one approved Worker and recorded one durable Done. A second chat reused the same native project and required its own enrollment. | App/backend restart recovery, fork, move, and automatic push or focus |
+| Antigravity App 2.35.2 on Linux | The original conversation enrolled, read its own status, ran one approved Worker and recorded one durable Done. A second chat reused the same native project and required its own enrollment. Opt-in read-only Worker history recovery is covered by source fixtures. | Live original-chat recovery across App/backend restart, fork, move, and automatic push or focus |
 | OpenCode TUI, Antigravity CLI and IDE | No external chat adapter | Separate client qualification |
 
 An OpenCode tool result contains the selected server instance, original session
@@ -261,15 +261,43 @@ only. A sibling or fork needs separate verified capture and enrollment. A
 different or ambiguous workspace reported by a verified hook invalidates the
 enrollment. A move without an observed hook remains an open qualification case.
 
-An App or language-server restart changes the live instance. Old enrollments
-are refused and a fresh enrollment creates a new binding. It cannot retrieve
-the old Worker receipt through the new binding. The old records remain in the
-original store. A supervisor restart under the same App/backend instance can
-reopen that store. Keep the original scope and reconcile original receipts
-before considering any new work. Native push and automatic focus are outside
-this adapter. Google documents `agentapi send-message` for explicitly enabled
-App sidecars. Its delivery semantics remain a separate qualification.
-[App sidecars](https://antigravity.google/docs/sidecars/#agentapi)
+An App or language-server restart changes the live instance. The prior enrollment
+stays attached to the original store and a new enrollment creates its own binding.
+A supervisor restart under the same App/backend instance can reopen the same
+enrollment. Keep the original scope and recover original receipts before
+considering any new work.
+
+### Read original Worker history after an App restart
+
+For the same project plugin and private control directory, the operator can
+append `"--history-original-binding", "<original-binding-id>"` to the arguments
+of the read MCP entry. Take the exact value from `binding_id` in the trusted
+original enrollment output. Restart the read MCP server through the App.
+Reopen the original conversation in its original project. A verified
+`PreInvocation` or `SessionStart` must witness the exact UUID and workspace in
+the new instance. Simply selecting a conversation may produce neither hook.
+Google's App hook documentation describes `SessionStart` as a once-per-new-
+conversation event. [App hooks](https://antigravity.google/docs/hooks)
+
+From the verified original conversation, call `backlog_worker_history` with the
+exact original `approval_id`. The tool returns one durable item and execution
+snapshot from the prior binding. `data: null` means there is no matching receipt.
+A pending dispatch with a null outcome has no reconciled result in the control
+store. A recorded Done carries the original item, revision, execution and
+result and delivery digests. This is a historical receipt and leaves the normal
+live enrollment, Worker authority and event cursor unchanged. The tool reads
+the control store without contacting the approved host or starting another
+Worker. Keep the read server pinned to the original enrollment only as long
+as needed.
+
+The conversation can pull its result when it is available for an ordinary
+turn. Google App sidecars document `agentapi send-message` as a prompt-bearing
+message to a conversation. A project setting applies when creating a new
+conversation. An embedded MCP Apps card can render a tool response. Automatic
+refresh needs separate verification that the App supplies the original
+conversation metadata on embedded calls. Background notification delivery and
+automatic focus remain unqualified. [App sidecars](https://antigravity.google/docs/sidecars/#agentapi) ·
+[MCP Apps](https://antigravity.google/docs/mcp-apps/#inline-in-chat)
 
 ## Antigravity App Worker pilot
 
@@ -447,3 +475,11 @@ Those tests use fixtures. Real client qualification is tracked independently:
   its completed item. The run exercised an operator-assisted flow in an
   open App. Automatic push, automatic focus, and recovery across an App
   or backend restart still need live qualification.
+- The read-only restart route uses fixture process ancestry and verified hook
+  events to check the original approval lookup, sibling and project isolation,
+  original and current revocation, and the unchanged receipt after control store
+  reopen. The fixtures exercise a pending receipt and a durable Done.
+- The installed 2.35.2 App also closed and relaunched under the same disposable
+  profile in a loopback-only virtual display. The App and backend process
+  identities changed and there were zero authentication, model or Worker
+  actions. Signed-in original-conversation recovery remains unverified.

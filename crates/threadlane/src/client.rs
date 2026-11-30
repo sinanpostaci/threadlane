@@ -178,6 +178,19 @@ impl SupervisorClient {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) async fn antigravity_worker_history(
+        &self,
+        request: &crate::external_clients::AntigravityWorkerHistoryRequest,
+    ) -> Result<crate::external_clients::AntigravityWorkerHistoryResponse, Error> {
+        self.send_json(
+            Method::POST,
+            crate::external_clients::ANTIGRAVITY_HISTORY_PATH,
+            Some(request),
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) async fn antigravity_observation(
         &self,
         request: &crate::external_clients::AntigravityObservationRequest,

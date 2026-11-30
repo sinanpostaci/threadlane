@@ -4,7 +4,9 @@ use threadlane_core::client_conversations::{
     OpenCodeConversationKey,
 };
 use threadlane_core::{
-    BacklogItemKind, Command, Core, NewBacklogItem, WakeupStatus, WorkerBacklogAuthority,
+    BacklogItemKind, BacklogStatus, Command, Core, NewBacklogItem, WakeupStatus,
+    WorkerBacklogAuthority, WorkerBacklogCompletion, WorkerBacklogDispatchReceipt,
+    WorkerBacklogOutcome, WorkerBacklogOutcomeReport,
 };
 
 const CODEX: &str = "11111111-2222-4333-8444-555555555555";
@@ -240,6 +242,224 @@ fn app_enrollment_requires_verified_exact_observation_and_hides_external_owner()
     );
 }
 
+fn app_hook(
+    key: &AntigravityConversationKey,
+    event: AntigravityHookEvent,
+) -> AntigravityObservation {
+    AntigravityObservation {
+        instance: key.instance.clone(),
+        conversation_id: key.conversation_id.clone(),
+        project: key.project.clone(),
+        process_ticks: 7,
+        observed_at_ms: 100,
+        event,
+    }
+}
+
+#[test]
+fn resumed_app_can_read_exact_original_worker_without_inheriting_enrollment() {
+    use AntigravityHookEvent::{PreInvocation, SessionStart, StopIdle};
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("control.sqlite");
+    let mut core = Core::open(&database).unwrap();
+    let original = AntigravityConversationKey {
+        instance: "a".repeat(64),
+        conversation_id: AGY.into(),
+        project: "/project".into(),
+        project_fingerprint: "0".repeat(64),
+    };
+    core.record_verified_antigravity_observation(
+        &app_hook(&original, SessionStart),
+        &original.project_fingerprint,
+    )
+    .unwrap();
+    let binding = core.enroll_antigravity_conversation(&original).unwrap();
+    let approval_id = "apr_original";
+    let item = core
+        .create_backlog_item(
+            &binding,
+            "new-item",
+            NewBacklogItem {
+                title: "Worker receipt fixture".into(),
+                acceptance_condition: "Fixture delivery verified".into(),
+                delivery_description: "One fixture artifact".into(),
+                kind: BacklogItemKind::Worker,
+            },
+            1000,
+        )
+        .unwrap();
+    let execution = core
+        .reserve_worker_backlog_execution_operator_attested(
+            &binding,
+            "reserve",
+            &item.item_id,
+            item.revision,
+            WorkerBacklogAuthority {
+                approval_id: approval_id.into(),
+                subject_digest: "1".repeat(64),
+                task_id: "root".into(),
+                task_digest: "2".repeat(64),
+            },
+            2000,
+        )
+        .unwrap();
+    core.attach_worker_backlog_dispatch_receipt_operator_attested(
+        &binding,
+        "attach",
+        &item.item_id,
+        &execution.execution_ref,
+        execution.reservation_revision,
+        WorkerBacklogDispatchReceipt {
+            session_binding_id: "bnd_session".into(),
+            run_id: "r_original".into(),
+            worker_id: "w_original".into(),
+            profile_id: "fixture".into(),
+            execution_binding_digest: Some("3".repeat(64)),
+        },
+        3000,
+    )
+    .unwrap();
+
+    let resumed = AntigravityConversationKey {
+        instance: "b".repeat(64),
+        ..original.clone()
+    };
+    let resume_hook = app_hook(&resumed, PreInvocation);
+    core.record_antigravity_observation(&resume_hook).unwrap();
+    core.record_verified_antigravity_observation(
+        &app_hook(&resumed, StopIdle),
+        &resumed.project_fingerprint,
+    )
+    .unwrap();
+    assert!(core
+        .read_antigravity_worker_history(&resumed, &original, approval_id)
+        .is_err());
+    core.record_verified_antigravity_observation(&resume_hook, &resumed.project_fingerprint)
+        .unwrap();
+    let pending = core
+        .read_antigravity_worker_history(&resumed, &original, approval_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.item.status, BacklogStatus::Doing);
+    assert_eq!(pending.execution.execution_ref, execution.execution_ref);
+    assert!(pending.execution.outcome.is_none());
+    assert!(pending.execution.completion.is_none());
+
+    let result_digest = "4".repeat(64);
+    core.record_worker_backlog_outcome_operator_attested(
+        &binding,
+        "result",
+        &item.item_id,
+        &execution.execution_ref,
+        pending.item.revision,
+        WorkerBacklogOutcomeReport {
+            outcome: WorkerBacklogOutcome::Success,
+            note: "Fixture success".into(),
+            result_digest: Some(result_digest.clone()),
+        },
+        4000,
+    )
+    .unwrap();
+    let done = core
+        .complete_worker_backlog_item_operator_attested(
+            &binding,
+            "complete",
+            &item.item_id,
+            core.get_backlog_item(&binding, &item.item_id)
+                .unwrap()
+                .revision,
+            WorkerBacklogCompletion {
+                execution_ref: execution.execution_ref.clone(),
+                result_digest,
+                acceptance_note: "Checked fixture".into(),
+                acceptance_evidence: "Exact fixture evidence".into(),
+                delivery_digest: "5".repeat(64),
+            },
+            5000,
+        )
+        .unwrap();
+    let history = core
+        .list_backlog_history(&binding, &item.item_id, None, 10)
+        .unwrap();
+    drop(core);
+    let mut core = Core::open(&database).unwrap();
+
+    for _ in 0..2 {
+        let receipt = core
+            .read_antigravity_worker_history(&resumed, &original, approval_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.item, done.item);
+        assert_eq!(receipt.execution, done.execution);
+    }
+    assert_eq!(
+        core.list_backlog_history(&binding, &item.item_id, None, 10)
+            .unwrap(),
+        history
+    );
+    assert!(core.enroll_antigravity_conversation(&resumed).is_err());
+    assert!(core.resolve_antigravity_conversation(&resumed).is_err());
+    assert!(core
+        .read_antigravity_worker_history(&original, &original, approval_id)
+        .is_err());
+    let unobserved_original = AntigravityConversationKey {
+        instance: "c".repeat(64),
+        ..original.clone()
+    };
+    assert!(core
+        .read_antigravity_worker_history(&resumed, &unobserved_original, approval_id)
+        .is_err());
+    assert!(core
+        .read_antigravity_worker_history(&resumed, &original, "apr_unknown")
+        .unwrap()
+        .is_none());
+
+    for sibling in [
+        AntigravityConversationKey {
+            conversation_id: CODEX.into(),
+            ..resumed.clone()
+        },
+        AntigravityConversationKey {
+            instance: "c".repeat(64),
+            project: "/other-project".into(),
+            ..resumed.clone()
+        },
+        AntigravityConversationKey {
+            instance: "d".repeat(64),
+            project_fingerprint: "1".repeat(64),
+            ..resumed.clone()
+        },
+    ] {
+        core.record_verified_antigravity_observation(
+            &app_hook(&sibling, PreInvocation),
+            &sibling.project_fingerprint,
+        )
+        .unwrap();
+        assert!(core
+            .read_antigravity_worker_history(&sibling, &original, approval_id)
+            .is_err());
+    }
+    core.invalidate_antigravity_conversation(&resumed).unwrap();
+    core.record_verified_antigravity_observation(&resume_hook, &resumed.project_fingerprint)
+        .unwrap();
+    assert!(core
+        .read_antigravity_worker_history(&resumed, &original, approval_id)
+        .is_err());
+    core.invalidate_antigravity_conversation(&original).unwrap();
+    let later = AntigravityConversationKey {
+        instance: "e".repeat(64),
+        ..resumed
+    };
+    core.record_verified_antigravity_observation(
+        &app_hook(&later, PreInvocation),
+        &later.project_fingerprint,
+    )
+    .unwrap();
+    assert!(core
+        .read_antigravity_worker_history(&later, &original, approval_id)
+        .is_err());
+}
+
 #[test]
 fn only_session_start_establishes_app_provenance_even_for_legacy_rows_and_restarted_backends() {
     use AntigravityHookEvent::{PreInvocation, SessionStart, StopIdle};
@@ -279,8 +499,11 @@ fn only_session_start_establishes_app_provenance_even_for_legacy_rows_and_restar
     // An earlier candidate retained the binding and latest lifecycle snapshot, but
     // its schema had no durable original-chat provenance.
     let conn = rusqlite::Connection::open(&database).unwrap();
-    conn.execute_batch("ALTER TABLE antigravity_app_conversation_v1 DROP COLUMN session_started")
-        .unwrap();
+    conn.execute_batch(
+        "ALTER TABLE antigravity_app_conversation_v1 DROP COLUMN session_started;
+         ALTER TABLE antigravity_app_conversation_v1 DROP COLUMN resume_observed;",
+    )
+    .unwrap();
     drop(conn);
 
     let mut core = Core::open(&database).unwrap();
