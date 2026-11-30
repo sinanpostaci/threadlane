@@ -175,6 +175,10 @@ const BACKDROP_ROUNDING_TOLERANCE_PX: i32 = 2;
 #[cfg(target_os = "linux")]
 const WAYLAND_ON_DEMAND_TRANSITION_DELAY: Duration = Duration::from_millis(250);
 
+/// Maximum time to associate a focus loss with the initial request to relinquish priority.
+#[cfg(any(target_os = "linux", test))]
+const WAYLAND_INITIAL_HANDBACK_LIMIT: Duration = Duration::from_millis(500);
+
 /// Verification window after a Wayland layer-shell focus-loss notification before hiding, ensuring
 /// pointer movement from an external panel tray icon into the popover under `focus_follows_mouse yes`
 /// never dismisses the popover when the pointer enters it.
@@ -860,6 +864,25 @@ impl<H> OutsideClickCoordinatorState<H> {
             .iter()
             .filter(|s| s.phase.is_active_bounded())
             .count()
+    }
+
+    fn has_enabled_backdrops_for_attempt(
+        &self,
+        generation: u64,
+        attempt_ticket: u64,
+        monitor_count: usize,
+    ) -> bool {
+        self.active_generation == Some(generation)
+            && self.active_admission_seq == Some(attempt_ticket)
+            && self.latest_attempt_ticket == attempt_ticket
+            && !self.admission_in_progress
+            && monitor_count > 0
+            && self.surfaces.len() == monitor_count
+            && self.surfaces.iter().all(|surface| {
+                surface.generation == generation
+                    && surface.admission_seq == attempt_ticket
+                    && surface.phase.is_active_bounded()
+            })
     }
 
     #[cfg(test)]
@@ -1917,6 +1940,23 @@ pub enum WaylandFocusCheckDecision {
     DismissPopover,
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, Default)]
+enum InitialFocusHandback {
+    #[default]
+    Inactive,
+    Eligible,
+    Requested(Instant),
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy)]
+struct DeferredWaylandFocusCheck {
+    generation: u64,
+    attempt_ticket: u64,
+    initial_handback_pending: bool,
+}
+
 /// Pure generation-scoped tracker protecting Wayland layer-shell popovers from premature dismissal
 /// when moving the pointer from an external StatusNotifier tray bar across a gap into the popup
 /// under `focus_follows_mouse yes`, while fencing explicit controlled layer-shell remaps across
@@ -1932,6 +1972,7 @@ pub struct WaylandLayerFocusTracker {
     controlled_remap_ticket: Option<u64>,
     controlled_remap_depth: u32,
     cancelled_generation: Option<u64>,
+    initial_focus_handback: InitialFocusHandback,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1950,6 +1991,7 @@ impl WaylandLayerFocusTracker {
         self.controlled_remap_ticket = None;
         self.controlled_remap_depth = 0;
         self.cancelled_generation = None;
+        self.initial_focus_handback = InitialFocusHandback::Inactive;
         self.open_generation
     }
 
@@ -2007,6 +2049,7 @@ impl WaylandLayerFocusTracker {
         }
         let generation = self.open_generation;
         self.latest_attempt_ticket = self.latest_attempt_ticket.max(attempt_ticket);
+        self.initial_focus_handback = InitialFocusHandback::Inactive;
         if arm_layer_map {
             self.mapped = false;
             self.pointer_inside = false;
@@ -2220,6 +2263,43 @@ impl WaylandLayerFocusTracker {
     pub fn on_pointer_entered(&mut self) {
         if self.mapped {
             self.pointer_inside = true;
+            self.on_popup_input();
+        }
+    }
+
+    fn on_popup_input(&mut self) {
+        self.initial_focus_handback = InitialFocusHandback::Inactive;
+    }
+
+    fn expect_initial_focus_handback(&mut self) {
+        self.initial_focus_handback = InitialFocusHandback::Eligible;
+    }
+
+    fn record_initial_on_demand_request(
+        &mut self,
+        generation: u64,
+        attempt_ticket: u64,
+        now: Instant,
+    ) {
+        if self.mapped
+            && !self.is_fenced_or_superseded(generation)
+            && self.latest_attempt_ticket == attempt_ticket
+            && matches!(self.initial_focus_handback, InitialFocusHandback::Eligible)
+        {
+            self.initial_focus_handback = InitialFocusHandback::Requested(now);
+        }
+    }
+
+    fn deferred_focus_check(&self, now: Instant) -> DeferredWaylandFocusCheck {
+        let initial_handback_pending = matches!(
+            self.initial_focus_handback,
+            InitialFocusHandback::Requested(requested)
+                if now.saturating_duration_since(requested) <= WAYLAND_INITIAL_HANDBACK_LIMIT
+        );
+        DeferredWaylandFocusCheck {
+            generation: self.open_generation,
+            attempt_ticket: self.latest_attempt_ticket,
+            initial_handback_pending,
         }
     }
 
@@ -2236,6 +2316,7 @@ impl WaylandLayerFocusTracker {
     pub fn on_unmapped(&mut self) {
         self.mapped = false;
         self.pointer_inside = false;
+        self.initial_focus_handback = InitialFocusHandback::Inactive;
         self.controlled_remap_generation = None;
         self.controlled_remap_ticket = None;
         self.controlled_remap_depth = 0;
@@ -2252,19 +2333,32 @@ impl WaylandLayerFocusTracker {
         self.mapped && self.pointer_inside
     }
 
-    /// Evaluates whether a deferred focus-loss timer for `scheduled_generation` should dismiss the
-    /// popover.
-    pub fn evaluate_deferred_unfocus(
-        &self,
-        scheduled_generation: u64,
+    /// Evaluates whether the current attempt should dismiss after a native focus loss.
+    fn evaluate_deferred_unfocus(
+        &mut self,
+        check: DeferredWaylandFocusCheck,
         window_currently_visible: bool,
         window_currently_active: bool,
+        main_refocused_with_backdrops: bool,
     ) -> WaylandFocusCheckDecision {
+        if self.is_fenced_or_superseded(check.generation)
+            || self.latest_attempt_ticket != check.attempt_ticket
+        {
+            return WaylandFocusCheckDecision::KeepOpen;
+        }
+        let initial_handback = check.initial_handback_pending
+            && matches!(
+                self.initial_focus_handback,
+                InitialFocusHandback::Requested(_)
+            );
+        if initial_handback {
+            self.initial_focus_handback = InitialFocusHandback::Inactive;
+        }
         if !self.mapped
-            || self.open_generation != scheduled_generation
             || !window_currently_visible
             || window_currently_active
             || self.pointer_inside
+            || (initial_handback && main_refocused_with_backdrops)
         {
             WaylandFocusCheckDecision::KeepOpen
         } else {
@@ -6106,6 +6200,13 @@ fn schedule_wayland_on_demand_transition(
             keyboard_policy,
             sample,
         ) {
+            if w.is_active() && w.keyboard_mode() == KeyboardMode::Exclusive {
+                linux_runtime_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .focus_tracker
+                    .record_initial_on_demand_request(generation, attempt_ticket, Instant::now());
+            }
             w.set_keyboard_mode(KeyboardMode::OnDemand);
         }
     });
@@ -7082,6 +7183,11 @@ fn attach_linux_popover_signal_handlers(app: &AppHandle, gtk_win: &gtk::Applicat
         widget.add_events(gdk::EventMask::KEY_PRESS_MASK);
         let app_clone = app_for_escape.clone();
         widget.connect_key_press_event(move |_w, event| {
+            linux_runtime_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .focus_tracker
+                .on_popup_input();
             if event.keyval() == gdk::keys::constants::Escape {
                 hide_popover_window(&app_clone);
                 if let Some(tray) = app_clone.try_state::<TrayState>() {
@@ -7310,6 +7416,7 @@ fn record_active_open_target_if_current(
     generation: u64,
     attempt_ticket: u64,
     target: ActiveLinuxOpenTarget,
+    expect_initial_focus_handback: bool,
 ) {
     let mut guard = linux_runtime_state()
         .lock()
@@ -7320,7 +7427,17 @@ fn record_active_open_target_if_current(
         && !tracker.is_attempt_superseded(generation, attempt_ticket)
     {
         guard.active_open_target = Some((generation, target));
+        if expect_initial_focus_handback {
+            guard.focus_tracker.expect_initial_focus_handback();
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn is_main_gtk_window_active(app: &AppHandle) -> bool {
+    app.get_webview_window(MAIN_WINDOW_LABEL)
+        .and_then(|window| window.gtk_window().ok())
+        .is_some_and(|window| window.is_active())
 }
 
 /// Recomputes compact 3-row sizing, configures Wayland `zwlr_layer_shell_v1` anchors/margins/monitor
@@ -7393,6 +7510,10 @@ pub fn open_and_present_linux_popover(
     let gtk_backend = GtkOutsideClickBackend::new(app.clone(), display.clone());
 
     if is_layer_surface {
+        let expect_initial_focus_handback = source == PopoverActivationSource::TrayIconClick
+            && active_open_target == ActiveLinuxOpenTarget::CompositorDefault
+            && keyboard_policy == Some(WaylandKeyboardPolicy::ExclusiveThenOnDemand)
+            && is_main_gtk_window_active(app);
         let mut target = GtkPopupPresentationTarget {
             app,
             popover,
@@ -7416,6 +7537,7 @@ pub fn open_and_present_linux_popover(
                         open_generation,
                         attempt_ticket,
                         active_open_target,
+                        expect_initial_focus_handback,
                     );
                     drive_present_layer_popup_with_checkpoints(
                         cell,
@@ -7485,7 +7607,12 @@ pub fn open_and_present_linux_popover(
         }));
     }
 
-    record_active_open_target_if_current(open_generation, attempt_ticket, active_open_target);
+    record_active_open_target_if_current(
+        open_generation,
+        attempt_ticket,
+        active_open_target,
+        false,
+    );
 
     let x11_gdk_position = (plan.backend == LinuxDisplayBackend::X11)
         .then_some(plan.gdk_position)
@@ -7587,13 +7714,13 @@ pub fn handle_linux_popover_unfocused(app: &AppHandle, tray: &TrayState) {
         return;
     }
 
-    let (pointer_inside, scheduled_generation) = {
+    let (pointer_inside, check) = {
         let guard = linux_runtime_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         (
             guard.focus_tracker.is_pointer_inside(),
-            guard.focus_tracker.current_generation(),
+            guard.focus_tracker.deferred_focus_check(Instant::now()),
         )
     };
     if pointer_inside {
@@ -7611,14 +7738,27 @@ pub fn handle_linux_popover_unfocused(app: &AppHandle, tray: &TrayState) {
             release_outside_click_backdrops_on_main_thread();
             return;
         };
+        let main_refocused_with_backdrops = check.initial_handback_pending
+            && is_main_gtk_window_active(&app_clone)
+            && LINUX_OUTSIDE_CLICK_STATE.with(|cell| {
+                let monitor_count = w.display().n_monitors().max(0) as usize;
+                cell.borrow().has_enabled_backdrops_for_attempt(
+                    check.generation,
+                    check.attempt_ticket,
+                    monitor_count,
+                )
+            });
+        let visible = w.is_visible();
+        let active = w.is_active();
         let decision = {
-            let guard = linux_runtime_state()
+            let mut guard = linux_runtime_state()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.focus_tracker.evaluate_deferred_unfocus(
-                scheduled_generation,
-                w.is_visible(),
-                w.is_active(),
+                check,
+                visible,
+                active,
+                main_refocused_with_backdrops,
             )
         };
         if decision == WaylandFocusCheckDecision::DismissPopover {
@@ -7736,6 +7876,7 @@ pub fn refresh_linux_popover_size_on_scale_change(
                             refresh_generation,
                             attempt_ticket,
                             updated_target,
+                            false,
                         );
                     }
                     drive_present_layer_popup_with_checkpoints(
@@ -7785,7 +7926,12 @@ pub fn refresh_linux_popover_size_on_scale_change(
         return;
     };
     if let Some(updated_target) = refreshed_target {
-        record_active_open_target_if_current(refresh_generation, attempt_ticket, updated_target);
+        record_active_open_target_if_current(
+            refresh_generation,
+            attempt_ticket,
+            updated_target,
+            false,
+        );
     }
     let x11_gdk_position = (plan.backend == LinuxDisplayBackend::X11)
         .then_some(plan.gdk_position)
@@ -8161,6 +8307,7 @@ mod tests {
         let mut tracker = WaylandLayerFocusTracker::new();
         let gen1 = tracker.on_opening();
         assert_eq!(gen1, 1);
+        let gen1_check = tracker.deferred_focus_check(Instant::now());
 
         // 1. Under `focus_follows_mouse yes`, moving diagonally from the tray bar across a gap into
         //    the popup triggers focus-out first, followed milliseconds later by pointer-enter.
@@ -8170,7 +8317,7 @@ mod tests {
         tracker.on_pointer_left(true);
         assert!(tracker.is_pointer_inside());
         assert_eq!(
-            tracker.evaluate_deferred_unfocus(gen1, true, false),
+            tracker.evaluate_deferred_unfocus(gen1_check, true, false, false),
             WaylandFocusCheckDecision::KeepOpen,
             "must never dismiss when pointer moved from tray icon into popup or child webview"
         );
@@ -8180,7 +8327,7 @@ mod tests {
         tracker.on_pointer_left(false);
         assert!(!tracker.is_pointer_inside());
         assert_eq!(
-            tracker.evaluate_deferred_unfocus(gen1, true, false),
+            tracker.evaluate_deferred_unfocus(gen1_check, true, false, false),
             WaylandFocusCheckDecision::DismissPopover
         );
 
@@ -8189,15 +8336,136 @@ mod tests {
         let gen2 = tracker.on_opening();
         assert_eq!(gen2, 2);
         assert_eq!(
-            tracker.evaluate_deferred_unfocus(gen1, true, false),
+            tracker.evaluate_deferred_unfocus(gen1_check, true, false, false),
             WaylandFocusCheckDecision::KeepOpen,
             "stale focus-loss timer from previous open must be ignored"
         );
         // Nor does it dismiss if the window regained active keyboard focus.
+        let gen2_check = tracker.deferred_focus_check(Instant::now());
         assert_eq!(
-            tracker.evaluate_deferred_unfocus(gen2, true, true),
+            tracker.evaluate_deferred_unfocus(gen2_check, true, true, false),
             WaylandFocusCheckDecision::KeepOpen
         );
+    }
+
+    #[test]
+    fn wayland_initial_focus_handback_keeps_unentered_popup_only_once() {
+        let now = Instant::now();
+        let mut tracker = WaylandLayerFocusTracker::new();
+        let generation = tracker.begin_open_attempt(1, false);
+        tracker.expect_initial_focus_handback();
+        tracker.record_initial_on_demand_request(generation, 1, now);
+        let handback = tracker.deferred_focus_check(now + Duration::from_millis(250));
+
+        assert_eq!(
+            tracker.evaluate_deferred_unfocus(handback, true, false, true),
+            WaylandFocusCheckDecision::KeepOpen
+        );
+        tracker.record_initial_on_demand_request(generation, 1, now);
+        assert_eq!(
+            tracker.evaluate_deferred_unfocus(handback, true, false, true),
+            WaylandFocusCheckDecision::DismissPopover,
+            "later losses cannot reuse the initial handback"
+        );
+    }
+
+    #[test]
+    fn wayland_initial_focus_handback_requires_current_unentered_attempt_and_dismissal_coverage() {
+        let now = Instant::now();
+        let mut tracker = WaylandLayerFocusTracker::new();
+        let generation = tracker.begin_open_attempt(1, false);
+        tracker.expect_initial_focus_handback();
+        let before_request = tracker.deferred_focus_check(now);
+        tracker.record_initial_on_demand_request(generation, 1, now);
+        let handback = tracker.deferred_focus_check(now + Duration::from_millis(250));
+        let late_loss = tracker
+            .deferred_focus_check(now + WAYLAND_INITIAL_HANDBACK_LIMIT + Duration::from_millis(1));
+
+        assert_eq!(
+            tracker
+                .clone()
+                .evaluate_deferred_unfocus(before_request, true, false, true),
+            WaylandFocusCheckDecision::DismissPopover
+        );
+        assert_eq!(
+            tracker
+                .clone()
+                .evaluate_deferred_unfocus(late_loss, true, false, true),
+            WaylandFocusCheckDecision::DismissPopover
+        );
+        assert_eq!(
+            tracker.clone().evaluate_deferred_unfocus(handback, true, false, false),
+            WaylandFocusCheckDecision::DismissPopover,
+            "motionless startup must still dismiss when focus didn't return to main or coverage failed"
+        );
+
+        let mut keyboard_interacted = tracker.clone();
+        keyboard_interacted.on_popup_input();
+        assert_eq!(
+            keyboard_interacted.evaluate_deferred_unfocus(handback, true, false, true),
+            WaylandFocusCheckDecision::DismissPopover
+        );
+        let mut pointer_interacted = tracker.clone();
+        pointer_interacted.on_pointer_entered();
+        pointer_interacted.on_pointer_left(false);
+        assert_eq!(
+            pointer_interacted.evaluate_deferred_unfocus(handback, true, false, true),
+            WaylandFocusCheckDecision::DismissPopover
+        );
+
+        assert_eq!(
+            tracker.begin_refresh_attempt(2, false, false),
+            Some(generation)
+        );
+        assert_eq!(
+            tracker.evaluate_deferred_unfocus(handback, true, false, true),
+            WaylandFocusCheckDecision::KeepOpen,
+            "a stale blur check must not dismiss a newer attempt"
+        );
+        tracker.record_initial_on_demand_request(generation, 2, now);
+        let loss_after_refresh = tracker.deferred_focus_check(now);
+        assert_eq!(
+            tracker.evaluate_deferred_unfocus(loss_after_refresh, true, false, true),
+            WaylandFocusCheckDecision::DismissPopover,
+            "refresh cannot renew the initial handback"
+        );
+    }
+
+    #[test]
+    fn wayland_initial_focus_handback_requires_enabled_backdrops_on_every_output() {
+        let mut coordinator = OutsideClickCoordinatorState::new();
+        coordinator.active_generation = Some(1);
+        coordinator.active_admission_seq = Some(2);
+        coordinator.latest_attempt_ticket = 2;
+        coordinator.surfaces = build_pending_map_test_specs(2)
+            .into_iter()
+            .enumerate()
+            .map(|(index, spec)| TrackedBackdropSurface {
+                surface_id: index as u64 + 1,
+                generation: 1,
+                admission_seq: 2,
+                spec,
+                phase: BackdropLifecyclePhase::MappedEmpty,
+                pending_configured_size: None,
+                handle: (),
+            })
+            .collect();
+
+        for index in 0..coordinator.surfaces.len() {
+            assert!(!coordinator.has_enabled_backdrops_for_attempt(1, 2, 2));
+            coordinator.surfaces[index].phase = BackdropLifecyclePhase::ActiveBounded {
+                width: 1920,
+                height: 1080,
+            };
+        }
+        assert!(coordinator.has_enabled_backdrops_for_attempt(1, 2, 2));
+        assert!(!coordinator.has_enabled_backdrops_for_attempt(1, 2, 3));
+        assert!(!coordinator.has_enabled_backdrops_for_attempt(1, 2, 1));
+        coordinator.admission_in_progress = true;
+        assert!(!coordinator.has_enabled_backdrops_for_attempt(1, 2, 2));
+        coordinator.admission_in_progress = false;
+        coordinator.latest_attempt_ticket = 3;
+        assert!(!coordinator.has_enabled_backdrops_for_attempt(1, 2, 2));
     }
 
     #[test]

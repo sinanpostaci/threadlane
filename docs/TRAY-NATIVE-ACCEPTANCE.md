@@ -38,6 +38,15 @@ acceptance.
       alternating activations; generation-scoped `ActiveLinuxOpenTarget` and `TrayState::active_open_anchor`
       preserve the open generation's output choice across `ScaleFactorChanged` and `monitor-added`
       refreshes and clear cleanly on hide, unsolicited unmap, and `monitor-removed`.
+    - For an unlocated tray click while Threadlane's main window is active, the initial
+      `Exclusive` to `OnDemand` transition can return keyboard focus to that main window
+      before the pointer reaches the popup. One such handback keeps the popup visible if
+      the open attempt is current, the popup has received no pointer entry or key press,
+      and every admitted outside-click backdrop has enabled its bounded input region.
+      An outside press, Escape while the popup has keyboard focus, repeated tray activation,
+      and ordinary focus loss after popup interaction still dismiss. GTK and Wayland expose
+      focus state without a cause for the change. The one-shot check uses the app's own
+      keyboard mode request and a bounded interval for the initial focus loss.
   - Native Wayland (`zwlr_layer_shell_v1` v4+) empty-workspace and multi-monitor outside-click
     dismissal via bounded, main-thread-owned GTK3 transparent RGBA transient input surfaces
     (`LINUX_TRAY_BACKDROP_WINDOW_ROLE`, at most one per actual `gdk::Monitor`, capped at
@@ -477,6 +486,10 @@ new WebKit/Tauri webviews, global input hooks, root privileges, or extra tray ba
    the pointer sits elsewhere, compositor-default output choice applies; on Hyprland, `MenuOpenStatus`
    avoids pointer queries, whereas a keyboard-triggered SNI `Activate(0, 0)` with a live non-origin
    cursor would follow the cursor monitor when uniquely matched.
+   In private Sway with stock Dux, a click on the rotated output while the other output has
+   keyboard focus produces `Activate(0, 0)`. Sway selects its focused output for the
+   unpinned popup. The tray popup and outside-click surfaces receive no pointer event from
+   that click on the panel. Clicked-output placement remains unqualified in this case.
 
 ## 5. Sway VM Harness Verification Notes
 
@@ -525,3 +538,10 @@ new WebKit/Tauri webviews, global input hooks, root privileges, or extra tray ba
      `HEADLESS-2` `Quit` step. Live Hyprland + Dux/Quickshell
      click-time disambiguation on rotated/fractional host displays remains a separate host
      verification step beyond this headless Sway VM gate.
+  6. For the distinct private Dux/Sway opposite-focus case, keep Threadlane's main window on
+     the upright output and click its stock Dux icon on the rotated output. Capture the raw
+     SNI call, popup output and keyboard mode transition. With no subsequent input, the
+     popup must remain painted after the mode transition and a poll on the compositor-selected
+     output. Verify explicit repeat-click close, an inside action after reopen, Escape while
+     the popup has keyboard focus, and first outside-press dismissal on the other workspace.
+     Fallback visibility qualifies separately from placement on the clicked output.
