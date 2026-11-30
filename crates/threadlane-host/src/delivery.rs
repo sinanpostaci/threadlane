@@ -28,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use threadlane::{WorkerAcceptanceState, WorkerOutcomeSummary, WorkerSnapshot, WorkerStatus};
 use threadlane_authority::{ApprovalRecord, ApprovedTaskRecord};
-use threadlane_core::client_conversations::external_execution_owner;
+use threadlane_core::client_conversations::{
+    antigravity_execution_owner, external_execution_owner,
+};
 use threadlane_workers::{
     ensure_worktree_job_inactive_readonly, evaluate_diff_gate, is_commit_ancestor,
     is_control_config_path, load_and_verify_manifest, resolve_exact_commit_sha, run_sanitized_git,
@@ -449,8 +451,11 @@ fn verify_delivery_context<'a>(
         ));
     }
     let external_codex = task.provider == Some(WorkerProvider::CodexCli)
-        && external_execution_owner(&record.binding_id)
-            .is_ok_and(|owner| owner == record.thread_uuid);
+        && [external_execution_owner, antigravity_execution_owner]
+            .into_iter()
+            .any(|derive_owner| {
+                derive_owner(&record.binding_id).is_ok_and(|owner| owner == record.thread_uuid)
+            });
     if !external_codex {
         if worker.observed_model.as_deref() != Some(task.base_model.as_str()) {
             return Err(invalid_delivery(
