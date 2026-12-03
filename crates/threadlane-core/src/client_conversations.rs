@@ -98,18 +98,20 @@ pub(crate) fn init_client_conversation_schema(tx: &Transaction<'_>) -> Result<()
             project_fingerprint TEXT NOT NULL,
             invalidated INTEGER NOT NULL CHECK (invalidated IN (0, 1)),
             session_started INTEGER NOT NULL DEFAULT 0 CHECK (session_started IN (0, 1)),
+            resume_observed INTEGER NOT NULL DEFAULT 0 CHECK (resume_observed IN (0, 1)),
             binding_id TEXT UNIQUE REFERENCES bindings(binding_id),
             PRIMARY KEY (instance, conversation_id)
          );",
     )?;
-    let has_session_started = {
+    let (has_session_started, has_resume_observed) = {
         let mut columns = tx.prepare("PRAGMA table_info(antigravity_app_conversation_v1)")?;
         let mut rows = columns.query([])?;
-        let mut found = false;
+        let mut found = (false, false);
         while let Some(row) = rows.next()? {
-            if row.get::<_, String>(1)? == "session_started" {
-                found = true;
-                break;
+            match row.get::<_, String>(1)?.as_str() {
+                "session_started" => found.0 = true,
+                "resume_observed" => found.1 = true,
+                _ => {}
             }
         }
         found
@@ -121,6 +123,13 @@ pub(crate) fn init_client_conversation_schema(tx: &Transaction<'_>) -> Result<()
             "ALTER TABLE antigravity_app_conversation_v1
              ADD COLUMN session_started INTEGER NOT NULL DEFAULT 0
              CHECK (session_started IN (0, 1));",
+        )?;
+    }
+    if !has_resume_observed {
+        tx.execute_batch(
+            "ALTER TABLE antigravity_app_conversation_v1
+             ADD COLUMN resume_observed INTEGER NOT NULL DEFAULT 0
+             CHECK (resume_observed IN (0, 1));",
         )?;
     }
     Ok(())
@@ -192,7 +201,7 @@ impl Core {
         verified_antigravity_binding(&self.conn, key)
     }
 
-    /// Stores one verified hook observation. Only SessionStart establishes provenance.
+    /// Stores one verified hook observation. Only SessionStart permits normal enrollment.
     pub fn record_verified_antigravity_observation(
         &mut self,
         observation: &AntigravityObservation,
@@ -219,6 +228,16 @@ impl Core {
                 key_params,
             )?;
         }
+        if observation.event == AntigravityHookEvent::PreInvocation {
+            tx.execute(
+                "INSERT INTO antigravity_app_conversation_v1
+                    (instance, conversation_id, project, project_fingerprint, invalidated, resume_observed)
+                 VALUES (?1, ?2, ?3, ?4, 0, 1)
+                 ON CONFLICT (instance, conversation_id) DO UPDATE SET resume_observed = 1
+                 WHERE project = excluded.project AND project_fingerprint = excluded.project_fingerprint",
+                key_params,
+            )?;
+        }
         tx.execute(
             "UPDATE antigravity_app_conversation_v1 SET invalidated = 1
              WHERE instance = ?1 AND conversation_id = ?2
@@ -228,6 +247,57 @@ impl Core {
         record_antigravity_observation_tx(&tx, observation)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Reads one reconciled or pending Worker receipt from an explicitly pinned
+    /// original enrollment after a verified hook from the same conversation and
+    /// workspace in a different live instance. This grants no enrollment.
+    pub fn read_antigravity_worker_history(
+        &self,
+        current: &AntigravityConversationKey,
+        original: &AntigravityConversationKey,
+        approval_id: &str,
+    ) -> Result<Option<crate::backlog_worker::WorkerBacklogNoticeSnapshot>, CoreError> {
+        validate_antigravity_key(current)?;
+        validate_antigravity_key(original)?;
+        if current.instance == original.instance
+            || current.conversation_id != original.conversation_id
+            || current.project != original.project
+            || current.project_fingerprint != original.project_fingerprint
+        {
+            return Err(invalid(
+                "conversation_id",
+                "recovery requires the original conversation and workspace in a different App instance",
+            ));
+        }
+        let witnessed: bool = self.conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM antigravity_app_conversation_v1
+                WHERE instance = ?1 AND conversation_id = ?2 AND project = ?3
+                  AND project_fingerprint = ?4 AND invalidated = 0
+                  AND (session_started = 1 OR resume_observed = 1)
+             )",
+            params![
+                current.instance,
+                current.conversation_id,
+                current.project,
+                current.project_fingerprint
+            ],
+            |row| row.get(0),
+        )?;
+        if !witnessed {
+            return Err(invalid(
+                "conversation_id",
+                "recovery requires a verified hook in a different App instance",
+            ));
+        }
+        let binding_id = verified_antigravity_binding(&self.conn, original)?.ok_or_else(|| {
+            invalid(
+                "conversation_id",
+                "original Antigravity history is not enrolled",
+            )
+        })?;
+        self.get_worker_backlog_notice_operator_attested(&binding_id, approval_id)
     }
 
     /// Invalidates the instance's conversation when an authenticated hook witnesses a

@@ -1029,6 +1029,10 @@ fn build_router(state: Arc<SharedState>) -> Router {
         .route(
             crate::external_clients::ANTIGRAVITY_BINDING_PATH,
             post(handle_antigravity_conversation),
+        )
+        .route(
+            crate::external_clients::ANTIGRAVITY_HISTORY_PATH,
+            post(handle_antigravity_worker_history),
         );
     router
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
@@ -1237,6 +1241,46 @@ async fn handle_antigravity_conversation(
     }
     .map_err(|err| map_core_error(&state, "Antigravity conversation resolution failed", err))?;
     Ok(Json(AntigravityBindingResponse { binding_id }))
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_antigravity_worker_history(
+    State(state): State<Arc<SharedState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<
+    Json<crate::external_clients::AntigravityWorkerHistoryResponse>,
+    (StatusCode, Json<ApiError>),
+> {
+    use crate::external_clients::{
+        AntigravityWorkerHistoryRequest, AntigravityWorkerHistoryResponse, ScopeFencePath,
+    };
+
+    verify_bearer_auth(&headers, &state.token)?;
+    let request: AntigravityWorkerHistoryRequest = parse_json_body(body)?;
+    let mut access = state.acquire_for_request().await?;
+    let original = access
+        .core_mut()
+        .bound_antigravity_conversation(&request.original_binding_id)
+        .map_err(|err| map_core_error(&state, "Antigravity Worker history read failed", err))?
+        .ok_or_else(|| {
+            antigravity_fence_error(Error::Transport(
+                "original Antigravity history is not enrolled".into(),
+            ))
+        })?;
+    for key in [&request.current, &original] {
+        ScopeFencePath::new(&state.state_dir, key)
+            .and_then(|scope| scope.check_unrevoked())
+            .map_err(antigravity_fence_error)?;
+    }
+    let receipt = access
+        .core_mut()
+        .read_antigravity_worker_history(&request.current, &original, &request.approval_id)
+        .map_err(|err| map_core_error(&state, "Antigravity Worker history read failed", err))?;
+    Ok(Json(AntigravityWorkerHistoryResponse {
+        original_instance: original.instance,
+        receipt,
+    }))
 }
 
 #[cfg(target_os = "linux")]

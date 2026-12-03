@@ -21,7 +21,7 @@ use super::antigravity_identity::{self, AppProof, ProjectPin, APP_VERSION};
 use super::linux::Process;
 use super::{
     canonical_absolute, canonical_project, linux, AntigravityBindingRequest, AntigravityEvent,
-    AntigravityObservationRequest, AntigravityScope,
+    AntigravityObservationRequest, AntigravityScope, AntigravityWorkerHistoryRequest,
 };
 use crate::client::SupervisorClient;
 use crate::error::Error;
@@ -29,6 +29,7 @@ use crate::mcp::NATIVE_CHAT_PROJECT_POLICY;
 
 const ANTIGRAVITY_INPUT_LIMIT: usize = 256 * 1024;
 const CONVERSATION_META: &str = "antigravity.google/root_conversation_id";
+const WORKER_HISTORY_TOOL: &str = "backlog_worker_history";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,12 +229,12 @@ pub(super) async fn enroll(
     Ok(())
 }
 
-pub(super) async fn serve_stdio(scope: AntigravityScope) -> Result<(), Error> {
+pub(super) async fn serve_stdio(
+    scope: AntigravityScope,
+    history_original_binding: Option<String>,
+) -> Result<(), Error> {
     let adapter = AntigravityAdapter::from_mcp_parent(scope)?;
-    let server = AntigravityMcp {
-        adapter,
-        tool_router: AntigravityMcp::tool_router(),
-    };
+    let server = AntigravityMcp::new(adapter, history_original_binding);
     server
         .serve(rmcp::transport::stdio())
         .await
@@ -382,26 +383,34 @@ impl AntigravityAdapter {
         self.binding(conversation, false).await
     }
 
-    async fn binding(
-        &self,
-        conversation: &str,
-        enroll: bool,
-    ) -> Result<VerifiedAntigravityScope, Error> {
+    fn current_key(&self, conversation: &str) -> Result<AntigravityConversationKey, Error> {
         if !valid_antigravity_conversation(conversation) {
             return Err(antigravity_identity::unverified());
         }
+        Ok(AntigravityConversationKey {
+            instance: self.source.proof.instance().to_owned(),
+            conversation_id: conversation.to_owned(),
+            project: self.source.project.canonical().to_owned(),
+            project_fingerprint: self.source.project.fingerprint(),
+        })
+    }
+
+    fn state_generation(&self) -> Result<StateGeneration, Error> {
         self.recheck_local_process()?;
         let directory = self
             .control
             .state_dir()
             .ok_or_else(antigravity_identity::unverified)?;
-        let generation = Arc::new(StateGeneration::capture(directory)?);
-        let key = AntigravityConversationKey {
-            instance: self.source.proof.instance().to_owned(),
-            conversation_id: conversation.to_owned(),
-            project: self.source.project.canonical().to_owned(),
-            project_fingerprint: self.source.project.fingerprint(),
-        };
+        StateGeneration::capture(directory)
+    }
+
+    async fn binding(
+        &self,
+        conversation: &str,
+        enroll: bool,
+    ) -> Result<VerifiedAntigravityScope, Error> {
+        let key = self.current_key(conversation)?;
+        let generation = Arc::new(self.state_generation()?);
         let response = self
             .control
             .antigravity_conversation(&AntigravityBindingRequest {
@@ -460,9 +469,30 @@ struct BacklogItemParams {
     item_id: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WorkerHistoryParams {
+    approval_id: String,
+}
+
 struct AntigravityMcp {
     adapter: AntigravityAdapter,
+    history_original_binding: Option<String>,
     tool_router: ToolRouter<Self>,
+}
+
+impl AntigravityMcp {
+    fn new(adapter: AntigravityAdapter, history_original_binding: Option<String>) -> Self {
+        let mut tool_router = Self::tool_router();
+        if history_original_binding.is_none() {
+            tool_router.remove_route(WORKER_HISTORY_TOOL);
+        }
+        Self {
+            adapter,
+            history_original_binding,
+            tool_router,
+        }
+    }
 }
 
 #[tool_router]
@@ -561,6 +591,65 @@ impl AntigravityMcp {
             "data": item
         })))
     }
+
+    #[tool(
+        description = "Read the original approval's durable Worker receipt after an App restart. A null outcome has no reconciled result. A Done receipt is historical. This tool does not run, reconcile, acknowledge, or complete a Worker.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn backlog_worker_history(
+        &self,
+        Parameters(params): Parameters<WorkerHistoryParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let original_binding = self
+            .history_original_binding
+            .as_ref()
+            .filter(|_| self.adapter.source.mcp_origin)
+            .ok_or_else(|| mcp_error(antigravity_identity::unverified()))?;
+        let current = self
+            .adapter
+            .current_key(conversation_metadata(&context.meta)?)
+            .map_err(mcp_error)?;
+        let generation = self.adapter.state_generation().map_err(mcp_error)?;
+        let request = AntigravityWorkerHistoryRequest {
+            current,
+            original_binding_id: original_binding.clone(),
+            approval_id: params.approval_id,
+        };
+        let response = self
+            .adapter
+            .control
+            .antigravity_worker_history(&request)
+            .await
+            .map_err(mcp_error)?;
+        let current_fence = self
+            .adapter
+            .scope_fence_path(&request.current)
+            .map_err(mcp_error)?;
+        let original_key = AntigravityConversationKey {
+            instance: response.original_instance,
+            ..request.current
+        };
+        let original_fence = self
+            .adapter
+            .scope_fence_path(&original_key)
+            .map_err(mcp_error)?;
+        let _current = current_fence.lock_live().map_err(mcp_error)?;
+        let _original = original_fence.lock_live().map_err(mcp_error)?;
+        generation.recheck().map_err(mcp_error)?;
+        self.adapter.recheck_local_process().map_err(mcp_error)?;
+        current_fence.check_unrevoked().map_err(mcp_error)?;
+        original_fence.check_unrevoked().map_err(mcp_error)?;
+        Ok(CallToolResult::structured(json!({
+            "untrusted_data": true,
+            "data": response.receipt
+        })))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -583,6 +672,196 @@ mod tests {
     const CONVERSATION_A: &str = "272dcfaa-f187-45b2-96b3-acde79efc9a3";
     const CONVERSATION_B: &str = "272dcfaa-f187-45b2-96b3-acde79efc9a4";
     const CONVERSATION_C: &str = "272dcfaa-f187-45b2-96b3-acde79efc9a5";
+
+    #[tokio::test]
+    async fn app_mcp_history_requires_the_original_metadata_and_fresh_project_witness() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        let state_dir = directory.path().join("control");
+        fs::create_dir(&project).unwrap();
+        let supervisor = crate::Supervisor::start(crate::SupervisorConfig {
+            state_dir: state_dir.clone(),
+            tick_interval: Duration::from_millis(15),
+            codex: None,
+            workers: None,
+        })
+        .await
+        .unwrap();
+        let mut child = Command::new("sleep").arg("15").spawn().unwrap();
+        let proof = AppProof::fixture_for_mcp_child(linux::process(child.id()).unwrap()).unwrap();
+        let adapter = AntigravityAdapter::new(
+            AntigravityScope {
+                state_dir,
+                app_executable: linux::executable(std::process::id()).unwrap(),
+                project,
+            },
+            proof,
+            true,
+        )
+        .unwrap();
+        let original_instance = "a".repeat(64);
+        let original = AntigravityConversationKey {
+            instance: original_instance.clone(),
+            ..adapter.current_key(CONVERSATION_A).unwrap()
+        };
+        let record = |conversation: &str, event, instance: &str| {
+            verified_hook_request(
+                HookInput {
+                    conversation_id: conversation.into(),
+                    workspace_paths: vec![adapter.source.project.canonical().into()],
+                    fully_idle: None,
+                },
+                &adapter.source.project,
+                event,
+                instance,
+                10,
+                100,
+            )
+            .unwrap()
+        };
+        adapter
+            .control
+            .antigravity_observation(&record(
+                CONVERSATION_A,
+                AntigravityEvent::SessionStart,
+                &original_instance,
+            ))
+            .await
+            .unwrap();
+        let original_binding = adapter
+            .control
+            .antigravity_conversation(&AntigravityBindingRequest {
+                key: original.clone(),
+                enroll: true,
+            })
+            .await
+            .unwrap()
+            .binding_id
+            .unwrap();
+        adapter
+            .control
+            .antigravity_observation(&record(
+                CONVERSATION_B,
+                AntigravityEvent::SessionStart,
+                &original.instance,
+            ))
+            .await
+            .unwrap();
+        let sibling_binding = adapter
+            .control
+            .antigravity_conversation(&AntigravityBindingRequest {
+                key: AntigravityConversationKey {
+                    conversation_id: CONVERSATION_B.into(),
+                    ..original.clone()
+                },
+                enroll: true,
+            })
+            .await
+            .unwrap()
+            .binding_id
+            .unwrap();
+        assert_ne!(original_binding, sibling_binding);
+
+        let (server_io, client_io) = tokio::io::duplex(128 * 1024);
+        let server = AntigravityMcp::new(adapter.clone(), Some(original_binding));
+        let wire = tokio::spawn(async move {
+            server
+                .serve(server_io)
+                .await
+                .unwrap()
+                .waiting()
+                .await
+                .unwrap()
+        });
+        let (read, mut write) = split(client_io);
+        let mut read = BufReader::new(read).lines();
+        send_frame(
+            &mut write,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": {"name": "App restart fixture", "version": "1"}}
+            }),
+        )
+        .await;
+        assert_eq!(read_frame(&mut read).await["id"], 1);
+        send_frame(
+            &mut write,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        send_frame(
+            &mut write,
+            json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let list = read_frame(&mut read).await;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+        assert!(tools.iter().any(|tool| {
+            tool["name"] == WORKER_HISTORY_TOOL && tool["annotations"]["readOnlyHint"] == true
+        }));
+
+        let history = |id, meta: Value, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": WORKER_HISTORY_TOOL, "_meta": meta, "arguments": arguments}
+            })
+        };
+        let target = json!({(CONVERSATION_META): CONVERSATION_A});
+        let approval = json!({"approval_id": "apr_no_worker"});
+        send_frame(&mut write, history(2, target.clone(), approval.clone())).await;
+        assert_refused(&read_frame(&mut read).await);
+        for conversation in [CONVERSATION_A, CONVERSATION_B] {
+            adapter
+                .control
+                .antigravity_observation(&record(
+                    conversation,
+                    AntigravityEvent::PreInvocation,
+                    adapter.source.proof.instance(),
+                ))
+                .await
+                .unwrap();
+        }
+        for (id, meta, arguments) in [
+            (3, json!({}), approval.clone()),
+            (
+                4,
+                json!({(CONVERSATION_META): CONVERSATION_B}),
+                approval.clone(),
+            ),
+            (
+                5,
+                target.clone(),
+                json!({"approval_id": "apr_no_worker", "original_binding_id": "bnd_other"}),
+            ),
+        ] {
+            send_frame(&mut write, history(id, meta, arguments)).await;
+            assert_refused(&read_frame(&mut read).await);
+        }
+        send_frame(&mut write, history(6, target.clone(), approval.clone())).await;
+        assert_eq!(
+            read_frame(&mut read).await["result"]["structuredContent"],
+            json!({"untrusted_data": true, "data": null}),
+        );
+        send_frame(&mut write, call(7, target.clone(), json!({}))).await;
+        assert_refused(&read_frame(&mut read).await);
+        adapter
+            .control
+            .antigravity_observation(&AntigravityObservationRequest::InvalidateVerified {
+                key: original,
+            })
+            .await
+            .unwrap();
+        send_frame(&mut write, history(8, target, approval)).await;
+        assert_refused(&read_frame(&mut read).await);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        write.shutdown().await.unwrap();
+        wire.await.unwrap();
+        supervisor.shutdown().await;
+    }
 
     #[tokio::test]
     async fn app_mcp_revalidates_the_exact_origin_and_conversation_on_each_call() {
@@ -652,10 +931,7 @@ mod tests {
         }
 
         let (server_io, client_io) = tokio::io::duplex(128 * 1024);
-        let server = AntigravityMcp {
-            adapter: adapter.clone(),
-            tool_router: AntigravityMcp::tool_router(),
-        };
+        let server = AntigravityMcp::new(adapter.clone(), None);
         let wire = tokio::spawn(async move {
             server
                 .serve(server_io)

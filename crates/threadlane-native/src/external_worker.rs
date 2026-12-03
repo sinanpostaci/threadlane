@@ -75,6 +75,10 @@ pub(crate) struct WorkerStores {
 }
 
 impl WorkerStores {
+    pub(crate) fn host_store_paths(&self) -> (&Path, &Path) {
+        (&self.authority_dir, &self.sessions_dir)
+    }
+
     fn open(&self, state_dir: &Path) -> Result<(Arc<AuthorityStore>, PathBuf), Box<dyn Error>> {
         let workflow = open_workflow_stores(Some(&self.registry_dir), Some(&self.plans_dir))?
             .ok_or("missing workflow stores")?;
