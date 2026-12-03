@@ -56,7 +56,7 @@
               python3
               cargo-tauri
               nodejs
-            ]) ++ pkgs.lib.optionals pkgs.stdenv.isLinux (with pkgs; [
+            ]) ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
               gtk3
               gtk-layer-shell
               desktopWebkitgtk
@@ -65,12 +65,12 @@
               librsvg
               glib-networking
               gsettings-desktop-schemas
-            ]) ++ pkgs.lib.optionals pkgs.stdenv.isDarwin (with pkgs; [
+            ]) ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin (with pkgs; [
               openssl
               libiconv
             ]);
 
-            shellHook = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+            shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
               export XDG_DATA_DIRS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}:${pkgs.gtk3}/share:''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
             '';
@@ -92,7 +92,7 @@
           default = threadlaneApp;
           threadlane = threadlaneApp;
         }
-        // nixpkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           "threadlane-desktop" = {
             type = "app";
             program = "${packages."threadlane-desktop"}/bin/threadlane-desktop";

@@ -308,7 +308,7 @@ in
   inherit threadlane;
   default = threadlane;
 }
-// lib.optionalAttrs pkgs.stdenv.isLinux {
+// lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
   "threadlane-desktop" = threadlaneDesktop;
   "threadlane-desktop-playwright" = desktopPlaywright;
   "desktop-acceptance-vm" = desktopAcceptanceVm;
